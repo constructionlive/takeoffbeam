@@ -230,3 +230,78 @@ fn ai_images_snapshot() {
 	save(&mut h, "dark-ai-images");
 	h.state_mut().as_mut().unwrap().debug_session(&path).lock().clear();
 }
+
+/// The Price book window (with a few entries, and empty), and an item's Cost
+/// picker. `SNAP_DIR=/tmp/snaps cargo test -p takeoff-app --test snapshots pricebook_snapshot -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn pricebook_snapshot() {
+	use takeoff_core::pricebook::{self, PriceBook, PriceRow};
+	let dir = std::env::temp_dir().join(format!("takeoff-pb-snap-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	let path = pricebook::path_in(&dir);
+	let r = |code: &str, desc: &str, unit: &str, mat: f64, lab: f64, trade: &str| PriceRow {
+		code: Some(code.into()),
+		description: desc.into(),
+		unit: unit.into(),
+		material: Some(mat),
+		labor: Some(lab),
+		trade: Some(trade.into()),
+		source: Some("2026 unit prices.xlsx".into()),
+		..Default::default()
+	};
+	let mut b = PriceBook::default();
+	b.upsert(vec![
+		r("26 27 26.10", "Duplex receptacle 20A, white", "EA", 12.5, 30.0, "Electrical"),
+		r("26 27 26.20", "GFCI receptacle 20A", "EA", 28.0, 34.0, "Electrical"),
+		r("26 05 33.13", "EMT conduit 3/4\"", "LF", 2.1, 4.4, "Electrical"),
+		r("09 29 10.30", "Gypsum board 5/8\" type X", "SF", 0.62, 1.1, "Div 09 Finishes"),
+		r("09 68 13.10", "Carpet tile", "SF", 3.4, 1.0, "Div 09 Finishes"),
+		r("03 30 53.40", "Slab on grade 6\"", "SF", 4.8, 3.9, "Concrete"),
+		r("22 42 16.13", "Lavatory, wall hung", "EA", 410.0, 260.0, "Plumbing"),
+	]);
+	for (tag, theme) in [("dark", ThemeChoice::Dark), ("light", ThemeChoice::Light)] {
+		let _ = std::fs::remove_file(&path);
+		let mut h = harness(theme);
+		h.run_steps(3);
+		h.state_mut().as_mut().unwrap().debug_pricebook_path(path.clone());
+		h.state_mut().as_mut().unwrap().debug_open_pricebook();
+		h.run_steps(4);
+		save(&mut h, &format!("{tag}-pricebook-empty"));
+		pricebook::save(&path, &b).unwrap();
+		settle(&mut h, |_| false, Duration::from_millis(1300));
+		save(&mut h, &format!("{tag}-pricebook"));
+	}
+	// The Cost picker on a count item, on a copy of the drawing.
+	let src = std::env::var("SNAP_PDF").unwrap_or_else(|_| "/Users/office/Downloads/drawing.pdf".into());
+	let pdf = dir.join("drawing.pdf");
+	std::fs::copy(&src, &pdf).unwrap();
+	let mut h = harness(ThemeChoice::Dark);
+	h.run_steps(3);
+	h.state_mut().as_mut().unwrap().debug_pricebook_path(path.clone());
+	let ctx = h.ctx.clone();
+	h.state_mut().as_mut().unwrap().open(pdf, &ctx);
+	settle(&mut h, |a| a.debug_doc().is_some_and(|d| d.loaded && d.base.contains_key(&d.page)), Duration::from_secs(20));
+	if let Some(d) = h.state_mut().as_mut().unwrap().debug_doc() {
+		let id = b.entries[0].id.clone();
+		d.doc.lock().edit("t", |t| {
+			let mut c = Category::new("c1", "Receptacles", "#F87171", CategoryKind::Count);
+			c.unit_cost = Some(40.0);
+			c.chest_item_id = Some(id);
+			t.categories.push(c);
+		});
+	}
+	h.state_mut().as_mut().unwrap().debug_right_tab(0);
+	h.run_steps(3);
+	h.get_by_label(takeoff_app::icons::ELLIPSIS).click();
+	h.run_steps(3);
+	h.get_by_label_contains("From price book…").click();
+	settle(&mut h, |_| false, Duration::from_millis(500));
+	save(&mut h, "dark-pricebook-picker");
+	h.state_mut().as_mut().unwrap().debug_attach_files(&[dir.join("2026 unit prices.xlsx")]);
+	h.state_mut().as_mut().unwrap().debug_right_tab(2);
+	h.key_press(egui::Key::Escape);
+	h.run_steps(4);
+	save(&mut h, "dark-ai-file");
+	let _ = std::fs::remove_dir_all(&dir);
+}

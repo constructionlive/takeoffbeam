@@ -122,6 +122,9 @@ pub struct AiPanel {
 	attached: Vec<ViewAttachment>,
 	/// Pictures added to the message being written (file, drop or paste).
 	attached_images: Vec<UserImage>,
+	/// Files (spreadsheets) attached to the message being written, at their
+	/// own paths; the message names them for the AI to read.
+	attached_files: Vec<PathBuf>,
 	/// Why the last picture could not be added.
 	image_error: Option<String>,
 	/// A V key press reached us since the last release (so a release without
@@ -176,6 +179,7 @@ impl AiPanel {
 			others: Vec::new(),
 			attached: Vec::new(),
 			attached_images: Vec::new(),
+			attached_files: Vec::new(),
 			image_error: None,
 			v_pressed_seen: false,
 			last_text_paste: None,
@@ -506,10 +510,13 @@ impl AiPanel {
 			return;
 		}
 		takeoff_agent::set_local_thinking(settings.local_thinking);
+		// What goes to the AI: the message plus a line per attached file. The
+		// files stay attached until a turn actually starts (not while queued).
+		let full = with_file_notes(&text, &self.attached_files);
 		if let Some((ch, model)) = channel_model(&settings.model) {
 			let model = model.to_string();
-			match self.start_channel_turn(ch, model, text, doc, settings) {
-				Ok(()) => {}
+			match self.start_channel_turn(ch, model, full, doc, settings) {
+				Ok(()) => self.attached_files.clear(),
 				Err(e) => self.live = Live { error: Some(e), ..Default::default() },
 			}
 			return;
@@ -530,8 +537,9 @@ impl AiPanel {
 					images: self.attached_images.clone(),
 				};
 				let transcript_len = session.lock().transcript().len();
-				self.live = Live { started: Some(Instant::now()), transcript_len, asked: text.clone(), asked_attachments: std::mem::take(&mut self.attached), asked_images: std::mem::take(&mut self.attached_images), ..Default::default() };
-				self.turn = Some(takeoff_agent::start_turn(session, ctx, text));
+				self.live = Live { started: Some(Instant::now()), transcript_len, asked: full.clone(), asked_attachments: std::mem::take(&mut self.attached), asked_images: std::mem::take(&mut self.attached_images), ..Default::default() };
+				self.attached_files.clear();
+				self.turn = Some(takeoff_agent::start_turn(session, ctx, full));
 				self.turn_doc = Some(doc.path.clone());
 				self.queued = None;
 			}
@@ -715,6 +723,17 @@ impl AiPanel {
 
 	// ── Pictures in the message ─────────────────────────────────────────
 
+	/// Attach spreadsheets (picked, or dropped on the window) to the message
+	/// being written; anything else is ignored.
+	pub fn attach_files(&mut self, paths: &[PathBuf]) {
+		for path in paths.iter().filter(|p| is_sheet_file(p)) {
+			let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+			if !self.attached_files.contains(&path) {
+				self.attached_files.push(path);
+			}
+		}
+	}
+
 	/// Add image files (picked, or dropped on the window) to the message being written.
 	pub fn attach_image_files(&mut self, paths: &[PathBuf]) {
 		for path in paths {
@@ -863,6 +882,42 @@ fn short(s: &str, n: usize) -> String {
 pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg"];
 const MAX_IMAGES_PER_MESSAGE: usize = 8;
 
+/// Spreadsheets the chat accepts; the AI reads them with its spreadsheet tool.
+pub const SHEET_EXTS: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods", "csv", "tsv"];
+
+pub fn is_sheet_file(path: &std::path::Path) -> bool {
+	path.extension().and_then(|e| e.to_str()).is_some_and(|e| SHEET_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+const FILE_NOTE: (&str, &str) = ("Attached file: ", " (use read_spreadsheet)");
+
+/// The message as sent: `text`, then one line per attached file.
+fn with_file_notes(text: &str, files: &[PathBuf]) -> String {
+	let mut out = text.to_string();
+	for (k, f) in files.iter().enumerate() {
+		out.push_str(if k == 0 { "\n\n" } else { "\n" });
+		out.push_str(&format!("{}{}{}", FILE_NOTE.0, f.display(), FILE_NOTE.1));
+	}
+	out
+}
+
+/// The reverse, for showing a sent message: the text without the file
+/// lines, and the files' paths.
+fn split_file_notes(text: &str) -> (String, Vec<PathBuf>) {
+	let mut files = Vec::new();
+	let mut kept = Vec::new();
+	for line in text.lines() {
+		match line.strip_prefix(FILE_NOTE.0).and_then(|r| r.strip_suffix(FILE_NOTE.1)) {
+			Some(path) => files.push(PathBuf::from(path)),
+			None => kept.push(line),
+		}
+	}
+	if files.is_empty() {
+		return (text.to_string(), files);
+	}
+	(kept.join("\n").trim_end().to_string(), files)
+}
+
 pub fn is_image_file(path: &std::path::Path) -> bool {
 	path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
@@ -897,6 +952,23 @@ fn store_chat_image(img: image::DynamicImage, name: &str) -> Result<UserImage, S
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn attached_files_are_named_in_the_message() {
+		assert!(is_sheet_file(Path::new("/a/Prices.XLSX")) && is_sheet_file(Path::new("b.csv")) && !is_sheet_file(Path::new("c.pdf")));
+		assert_eq!(with_file_notes("hi", &[]), "hi");
+		let files = [PathBuf::from("/x/prices.xlsx"), PathBuf::from("/x/more.csv")];
+		assert_eq!(with_file_notes("Import these", &files), "Import these\n\nAttached file: /x/prices.xlsx (use read_spreadsheet)\nAttached file: /x/more.csv (use read_spreadsheet)");
+		assert_eq!(split_file_notes(&with_file_notes("Import these", &files)), ("Import these".to_string(), files.to_vec()));
+		assert_eq!(split_file_notes("plain\ntext"), ("plain\ntext".to_string(), vec![]));
+		let mut panel_files = Vec::new();
+		for f in [PathBuf::from("/x/prices.xlsx"), PathBuf::from("/x/photo.png"), PathBuf::from("/x/prices.xlsx")] {
+			if is_sheet_file(&f) && !panel_files.contains(&f) {
+				panel_files.push(f);
+			}
+		}
+		assert_eq!(panel_files.len(), 1);
+	}
 
 	/// A long user message must wrap inside the panel, and must not shift the
 	/// transcript that follows it off the panel's left edge.

@@ -116,6 +116,10 @@ reads positions off a numbered **view** (`v3`) and the tools convert them.
 | `switch_drawing` | Move its tools to another open drawing (tab) |
 | `add_overlay` / `update_overlays` | Lay an SVG, image or HTML page over part of the sheet, semi-transparent |
 | `bash` | Run a command in the workspace folder (bash; PowerShell on Windows) |
+| `read_spreadsheet` | Read an Excel, ODS or CSV file: sheet names, size and rows with row numbers |
+| `import_prices` | Add unit prices to the price book (up to 500 rows a call) |
+| `find_prices` | Search the price book |
+| `apply_prices` | Price takeoff items from the price book (unit must fit the item); `sync` refreshes linked items |
 
 ### Several drawings at once
 
@@ -139,6 +143,22 @@ is rendered to a transparent image with Google Chrome or Microsoft Edge, which m
 Overlays sit under your markups. Show or hide them, change their opacity or delete them under
 **Overlays** in the Takeoff tab. They are saved with the takeoff but not in exports. Overlays
 made from image or HTML files point at the file in the workspace, so keep it there.
+
+### Importing pricing
+
+Ask the AI to "import the prices in ~/Downloads/unit-prices.xlsx" (Excel .xlsx/.xls/.xlsm/.xlsb,
+OpenDocument .ods, or .csv/.tsv; a relative path is in the workspace folder). It reads the sheet,
+works out which columns are code, description, unit, material, labor and total, and imports the
+rows into your **price book**. There is one price book for the whole app, saved as
+`pricebook.json` in the app's settings folder (`~/Library/Application Support/Takeoff Desk/` on
+macOS). Re-importing updates entries with the same code (or, without codes, the same description
+and unit), so a new price list replaces the old prices.
+
+Then ask it to price the takeoff. It matches your takeoff items to price-book entries by name and
+unit, tells you which matches it is unsure of, and sets each item's unit cost (one undo step). An
+entry priced per a unit that does not fit the item, such as SF for a count, is refused. Priced
+items stay linked to their entry: after importing a new price list, "update the prices" refreshes
+them.
 
 The same tools are available to other AI apps through the [MCP server](cli.md#mcp).
 

@@ -55,6 +55,9 @@ both open. The user reviews your marks in the app: everything you add is tagged 
 - Mark what you are unsure of with `add_annotation` (a cloud or callout with a short note)
   instead of guessing a quantity.
 - One drawing per server. To work a second PDF, call `open_drawing` again.
+- Pricing: `read_spreadsheet` (Excel/ODS/CSV rows), `import_prices` (into the app-wide price
+  book, at most 500 rows a call), `find_prices`, `apply_prices` (price takeoff items; the unit
+  must fit the item's kind; `sync: true` refreshes linked items).
 - Do not claim a count you did not sweep for. Say which pages and regions you covered.
 
 ## Reporting

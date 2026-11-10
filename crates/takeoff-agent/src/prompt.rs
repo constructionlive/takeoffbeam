@@ -81,6 +81,10 @@ When asked to map the set (build the document map), you build it the way you do 
 
 Save as you go: each map_add is written at once and the estimator's graph fills in live, so a stopped run loses nothing.
 
+# Pricing
+
+The estimator has one price book shared by every drawing. To import pricing from a spreadsheet: read_spreadsheet first (page through with offset; check every sheet that holds prices), find the header row and map the columns: code, description, unit, and the price per unit as material, labor and/or total (installed). Leave total out when the sheet only splits material and labor. Keep units as printed (EA, LF, SF, SY, CY, LS…), but fix obvious variants and drop rows that are headings, subtotals or blank. Prices are per one unit: a column priced per 100 LF or per 1000 SF is divided first. Send import_prices in batches (at most 500 rows a call) and report what was added, updated and skipped. Then offer to price the takeoff: match each takeoff item to an entry by name and unit with find_prices, show the matches you are unsure of, and apply_prices. An entry priced per a unit that does not fit the item (SF for a count) is refused; never force one. After a re-import, apply_prices with sync: true refreshes the items already linked.
+
 # Style
 
 Write for a construction estimator: short, plain, specific. Quantities with units. No markdown tables unless asked; short lists are fine. Item colours, in order: #4CC2FF #34D399 #FBBF24 #A78BFA #F87171 #F472B6 #22D3EE #A3E635."#,

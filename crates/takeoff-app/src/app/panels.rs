@@ -60,7 +60,7 @@ impl TakeoffApp {
 					}
 					0 => {
 						if let Some(d) = self.docs.get_mut(active) {
-							self.right.takeoff(ui, d, &mut self.canvas, &mut self.settings, p);
+							self.right.takeoff(ui, d, &mut self.canvas, &mut self.settings, &mut self.pricebook, p);
 						}
 					}
 					1 => {

@@ -8,6 +8,7 @@ mod defs;
 mod items;
 pub mod map;
 mod pages;
+pub mod pricing;
 mod render;
 mod scale;
 pub mod vision;
@@ -106,6 +107,9 @@ pub struct ToolCtx {
 	pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 	/// The folder `bash` runs in and overlay files live in; None = no shell.
 	pub workspace: Option<std::path::PathBuf>,
+	/// The app-wide price book file; None = `pricing::default_price_book_path()`
+	/// (the app's config folder), which is where the app keeps it.
+	pub price_book: Option<std::path::PathBuf>,
 	/// Every drawing the agent can work on; `slots[0]` is the chat's own.
 	slots: Vec<Slot>,
 	active: usize,
@@ -130,6 +134,7 @@ impl ToolCtx {
 			snap: HashMap::new(),
 			cancel: None,
 			workspace: None,
+			price_book: None,
 			slots: vec![main],
 			active: 0,
 		}
@@ -442,6 +447,10 @@ fn dispatch(ctx: &mut ToolCtx, name: &str, args: Value) -> Result<ToolOutput, St
 		"bash" => workspace::bash(ctx, parse(name, args)?),
 		"add_overlay" => workspace::add_overlay(ctx, parse(name, args)?),
 		"update_overlays" => workspace::update_overlays(ctx, parse(name, args)?),
+		"read_spreadsheet" => pricing::read_spreadsheet(ctx, parse(name, args)?),
+		"import_prices" => pricing::import_prices(ctx, parse(name, args)?),
+		"find_prices" => pricing::find_prices(ctx, parse(name, args)?),
+		"apply_prices" => pricing::apply_prices(ctx, parse(name, args)?),
 		other => Err(format!("unknown tool '{other}'")),
 	}
 }

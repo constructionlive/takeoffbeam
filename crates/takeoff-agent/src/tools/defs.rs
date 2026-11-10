@@ -220,6 +220,30 @@ pub fn definitions() -> Vec<ToolDef> {
 			"items": {"type": "array", "items": {"type": "object", "properties": {
 				"id": {"type": "string"}, "opacity": {"type": "number"}, "hidden": {"type": "boolean"}, "label": {"type": "string"}, "delete": {"type": "boolean"}
 			}, "required": ["id"]}}}), &["items"]),
+		def("read_spreadsheet", "Read a spreadsheet the estimator gave you (.xlsx, .xlsm, .xlsb, .xls, .ods, .csv, .tsv): its sheet names, size, and rows as a text table with sheet row numbers and column letters (long cells cut short). Use it to find the header row and which columns hold code, description, unit, material, labor and total before import_prices. Up to 200 rows per call; page on with offset.", json!({
+			"path": {"type": "string", "description": "Absolute path, ~/…, or relative to the workspace folder."},
+			"sheet": {"type": "string", "description": "Sheet name or 1-based number (default: the first)."},
+			"offset": {"type": "integer", "description": "Rows to skip from the top of the sheet (default 0); each answer says the offset for the next rows."},
+			"limit": {"type": "integer", "description": "Rows to show, default 100, max 200."}}), &["path"]),
+		def("import_prices", "Add unit prices to the estimator's price book (app-wide, shared by every drawing; saved at once). Map the spreadsheet's columns yourself: one row per priced item, prices per ONE unit, sent as plain JSON numbers (12.5, not \"$12,50\"); text is read locale-aware but an ambiguous one (\"1,2345\") is dropped. total may be left out: it is then material + labor. A row matches an existing entry by code, else by description + unit, and updates it. Rows without a description or a price are skipped and reported. At most 500 rows per call: send a long sheet in batches.", json!({
+			"source": {"type": "string", "description": "The spreadsheet's file name (recorded on each entry)."},
+			"rows": {"type": "array", "maxItems": 500, "items": {"type": "object", "properties": {
+				"code": {"type": "string", "description": "Item / cost code, if the sheet has one."},
+				"description": {"type": "string"},
+				"unit": {"type": "string", "description": "As printed: EA, LF, SF, SY, CY, m, m², LS…"},
+				"material": {"type": "number", "description": "Material cost per unit."},
+				"labor": {"type": "number", "description": "Labor cost per unit."},
+				"total": {"type": "number", "description": "Installed cost per unit, if the sheet gives one."},
+				"supplier": {"type": "string"},
+				"trade": {"type": "string", "description": "Trade / division / section, e.g. Electrical, Div 09."},
+				"notes": {"type": "string"}}, "required": ["description", "unit"]}}}), &["source", "rows"]),
+		def("find_prices", "Search the price book by words, code, trade or supplier. Each hit: price id, code, description, unit, material / labor / total per unit, trade, source file. An empty query lists everything.", json!({
+			"query": {"type": "string"}, "limit": {"type": "integer", "description": "Default 20, max 100."}}), &["query"]),
+		def("apply_prices", "Price takeoff items from the price book: each assignment sets the item's unit cost to the entry's total and links it to the entry. An entry whose unit does not fit the item's kind (count ↔ EA, length ↔ LF/m, area ↔ SF/m²) is refused and reported. sync: true re-reads the price of every item already linked to the book (after a new import). One undo step.", json!({
+			"assignments": {"type": "array", "items": {"type": "object", "properties": {
+				"category_id": {"type": "string", "description": "Takeoff item (category) id or name."},
+				"price_id": {"type": "string", "description": "Price id from find_prices (pb_…)."}}, "required": ["category_id", "price_id"]}},
+			"sync": {"type": "boolean", "description": "Refresh every linked item's price from the book."}}), &[]),
 		def(
 			"bash",
 			"Run a shell command (bash; PowerShell on Windows) in your workspace folder, which persists between calls and turns. Use it to compute, convert, script (python, node…), fetch data, and write files you then overlay. Environment: TAKEOFF_PDF (the drawing's path, read-only use), TAKEOFF_WORKSPACE, TAKEOFF_PAGE. Default timeout 120s (max 600). Returns exit code, stdout and stderr (long output keeps its end).",

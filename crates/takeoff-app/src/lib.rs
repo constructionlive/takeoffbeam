@@ -15,6 +15,7 @@ pub mod map_panel;
 pub mod markups;
 pub mod open_files;
 pub mod pdf_undo;
+pub mod pricebook_view;
 pub mod right_panel;
 pub mod set_panel;
 pub mod settings;

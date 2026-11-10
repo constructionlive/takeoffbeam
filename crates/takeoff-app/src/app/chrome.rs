@@ -264,6 +264,10 @@ impl TakeoffApp {
 					self.export_json();
 				}
 			});
+			if ui.button(format!("{}  Price book…", i::BOOK_OPEN)).on_hover_text("Unit prices for estimating, imported by the AI from Excel or CSV").clicked() {
+				ui.close();
+				self.pricebook_window.show();
+			}
 			ui.separator();
 			if ui.add_enabled(has_doc, egui::Button::new(format!("{}  Close    ⌘W", i::X))).clicked() {
 				ui.close();

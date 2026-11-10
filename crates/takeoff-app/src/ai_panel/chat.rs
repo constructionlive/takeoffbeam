@@ -239,12 +239,18 @@ impl AiPanel {
 				}
 			}
 			if ui
-				.small_button(format!("{} Add image", i::IMAGE))
-				.on_hover_text(format!("Add photos or screenshots to your message. You can also drop image files on the window, or copy a picture and press {} in the message box.", if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" }))
+				.small_button(format!("{} Add file", i::FILE_PLUS))
+				.on_hover_text(format!("Add photos, screenshots or spreadsheets (e.g. a price list to import) to your message. You can also drop files on the window, or copy a picture and press {} in the message box.", if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" }))
 				.clicked()
 			{
-				if let Some(files) = rfd::FileDialog::new().add_filter("Images", IMAGE_EXTS).set_title("Add images to your message").pick_files() {
-					self.attach_image_files(&files);
+				let all: Vec<&str> = IMAGE_EXTS.iter().chain(SHEET_EXTS).copied().collect();
+				let picked = rfd::FileDialog::new().add_filter("Images and spreadsheets", &all).add_filter("Images", IMAGE_EXTS).add_filter("Spreadsheets", SHEET_EXTS).set_title("Add files to your message").pick_files();
+				if let Some(files) = picked {
+					let (sheets, images): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|f| is_sheet_file(f));
+					self.attach_files(&sheets);
+					if !images.is_empty() {
+						self.attach_image_files(&images);
+					}
 				}
 			}
 		});
@@ -257,6 +263,21 @@ impl AiPanel {
 		if !self.attached_images.is_empty() {
 			if let Some(k) = image_strip(ui, p, &self.attached_images, &mut self.thumbs, true) {
 				self.attached_images.remove(k);
+			}
+		}
+		if !self.attached_files.is_empty() {
+			let mut remove = None;
+			ui.horizontal_wrapped(|ui| {
+				for (k, f) in self.attached_files.iter().enumerate() {
+					let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+					chip(ui, p, &format!("{} {name}", i::FILE_SPREADSHEET)).on_hover_text(f.display().to_string());
+					if ui.small_button(i::X).on_hover_text("Remove").clicked() {
+						remove = Some(k);
+					}
+				}
+			});
+			if let Some(k) = remove {
+				self.attached_files.remove(k);
 			}
 		}
 		if let Some(e) = self.image_error.clone() {
@@ -310,11 +331,13 @@ impl AiPanel {
 							self.stop();
 						}
 					} else {
-						let can = !self.input.trim().is_empty() || !self.attached_images.is_empty();
+						let can = !self.input.trim().is_empty() || !self.attached_images.is_empty() || !self.attached_files.is_empty();
 						let b = ui.add_enabled(can, egui::Button::new(RichText::new(format!("{}  Send", i::SEND)).color(p.on_accent).font(theme::semibold(12.5))).fill(p.accent_fill).corner_radius(4));
 						if (b.clicked() || enter) && can {
 							let mut text = std::mem::take(&mut self.input).trim().to_string();
-							if text.is_empty() {
+							if text.is_empty() && !self.attached_files.is_empty() {
+								text = "Have a look at the attached file.".to_string();
+							} else if text.is_empty() {
 								text = if self.attached_images.len() == 1 { "Have a look at the attached image." } else { "Have a look at the attached images." }.to_string();
 							}
 							self.auto_pick_model(settings);
@@ -457,7 +480,11 @@ pub(super) fn chip(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response
 		.response
 }
 
+/// A message the estimator sent. Attached-file lines (meant for the AI) show
+/// as chips under it instead.
 pub(super) fn user_bubble(ui: &mut egui::Ui, p: &Palette, text: &str) {
+	let (text, files) = split_file_notes(text);
+	let text = text.as_str();
 	ui.add_space(6.0);
 	ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
 		let max = ui.available_width() * 0.85;
@@ -469,6 +496,14 @@ pub(super) fn user_bubble(ui: &mut egui::Ui, p: &Palette, text: &str) {
 			ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.text)).wrap().halign(egui::Align::LEFT));
 		});
 	});
+	if !files.is_empty() {
+		ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+			for f in files.iter().rev() {
+				let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+				chip(ui, p, &format!("{} {name}", i::FILE_SPREADSHEET)).on_hover_text(f.display().to_string());
+			}
+		});
+	}
 	ui.add_space(4.0);
 }
 

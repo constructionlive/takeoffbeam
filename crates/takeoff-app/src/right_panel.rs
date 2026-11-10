@@ -8,6 +8,7 @@ use takeoff_core::*;
 use crate::canvas::Canvas;
 use crate::docstate::OpenDoc;
 use crate::icons as i;
+use crate::pricebook_view::{self as pbv, PriceBookStore};
 use crate::settings::Settings;
 use crate::theme::{self, hex, to_hex, Palette};
 use crate::tools::Tool;
@@ -15,10 +16,18 @@ use crate::widgets;
 
 pub const SWATCHES: [&str; 12] = ["#E8531A", "#F87171", "#FBBF24", "#A3E635", "#34D399", "#22D3EE", "#4CC2FF", "#3B82F6", "#A78BFA", "#F472B6", "#64748B", "#111827"];
 
+enum BookEdit {
+	Apply(Box<takeoff_core::pricebook::PriceEntry>),
+	Unlink,
+	Sync,
+}
+
 #[derive(Default)]
 pub struct RightPanel {
 	pub tab: usize,
 	renaming: Option<(String, String)>,
+	/// Search text in the Cost field's price book picker.
+	book_query: String,
 	pub spaces: crate::spaces::SpacesPanel,
 }
 
@@ -46,11 +55,53 @@ pub(crate) fn color_row(ui: &mut egui::Ui, current: &str) -> Option<String> {
 impl RightPanel {
 	// ── Takeoff tab ─────────────────────────────────────────────────────
 
-	pub fn takeoff(&mut self, ui: &mut egui::Ui, doc: &mut OpenDoc, canvas: &mut Canvas, settings: &mut Settings, p: &Palette) {
+	/// Under an item's Cost: the price book entry it is linked to (with Unlink
+	/// and, if the book's price changed, Update) and a picker to price it from
+	/// the book.
+	fn price_from_book(&mut self, ui: &mut egui::Ui, book: &mut PriceBookStore, cat: &Category, p: &Palette) -> Option<BookEdit> {
+		book.refresh(false);
+		let mut edit = None;
+		if let Some(id) = cat.chest_item_id.as_deref().filter(|id| id.starts_with("pb_")) {
+			match book.book().get(id) {
+				Some(e) => {
+					ui.horizontal(|ui| {
+						ui.label(RichText::new(i::TAG).font(theme::icon_font(12.0)).color(p.text2));
+						ui.add(egui::Label::new(RichText::new(pbv::entry_title(e)).size(12.0).color(p.text)).truncate()).on_hover_text("Priced from the price book");
+					});
+					ui.label(RichText::new(pbv::entry_breakdown(e)).size(11.5).color(p.text2));
+					ui.horizontal(|ui| {
+						if cat.unit_cost != Some(e.total) && ui.small_button(format!("{}  Update to {}", i::REFRESH_CW, pbv::money(e.total))).on_hover_text("The price book has a different price now").clicked() {
+							edit = Some(BookEdit::Sync);
+						}
+						if ui.small_button(format!("{}  Unlink", i::X)).on_hover_text("Keep this price, but no longer follow the price book").clicked() {
+							edit = Some(BookEdit::Unlink);
+						}
+					});
+				}
+				None => {
+					ui.horizontal(|ui| {
+						widgets::hint(ui, p, "Its price book entry was deleted.");
+						if ui.small_button(format!("{}  Unlink", i::X)).clicked() {
+							edit = Some(BookEdit::Unlink);
+						}
+					});
+				}
+			}
+		}
+		ui.menu_button(format!("{}  From price book…", i::BOOK_OPEN), |ui| {
+			if let Some(e) = pbv::picker(ui, book, &mut self.book_query, cat.kind(), p) {
+				edit = Some(BookEdit::Apply(Box::new(e)));
+				ui.close();
+			}
+		});
+		edit
+	}
+
+	pub fn takeoff(&mut self, ui: &mut egui::Ui, doc: &mut OpenDoc, canvas: &mut Canvas, settings: &mut Settings, book: &mut PriceBookStore, p: &Palette) {
 		ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
 			self.scale_card(ui, doc, canvas, p);
 			ui.add_space(10.0);
-			self.items(ui, doc, canvas, settings, p);
+			self.items(ui, doc, canvas, settings, book, p);
 			self.spaces.ui(ui, doc, canvas, p);
 			crate::legends::panel(ui, doc, canvas, p);
 			self.overlays(ui, doc, p);
@@ -185,7 +236,7 @@ impl RightPanel {
 		});
 	}
 
-	fn items(&mut self, ui: &mut egui::Ui, doc: &mut OpenDoc, canvas: &mut Canvas, settings: &mut Settings, p: &Palette) {
+	fn items(&mut self, ui: &mut egui::Ui, doc: &mut OpenDoc, canvas: &mut Canvas, settings: &mut Settings, book: &mut PriceBookStore, p: &Palette) {
 		let lines = crate::spaces::summary_for(&doc.doc.lock(), self.spaces.filter.as_deref());
 		ui.horizontal(|ui| {
 			widgets::section_label(ui, p, "Takeoff items");
@@ -338,6 +389,26 @@ impl RightPanel {
 								}
 								ui.label(format!("per {}", if unit.is_empty() { "unit".into() } else { unit }));
 							});
+							if let Some(e) = self.price_from_book(ui, book, &cat, p) {
+								match &e {
+									BookEdit::Apply(entry) => pricebook::apply_to_category(entry, &mut c2),
+									BookEdit::Unlink => c2.chest_item_id = None,
+									BookEdit::Sync => {
+										book.book().sync_category(&mut c2);
+									}
+								}
+								let what = match e {
+									BookEdit::Apply(_) => "Price from book",
+									BookEdit::Unlink => "Unlink price",
+									BookEdit::Sync => "Update price",
+								};
+								let c3 = c2.clone();
+								doc.doc.lock().edit(what, |d| {
+									if let Some(x) = d.categories.iter_mut().find(|x| x.id == cid) {
+										*x = c3;
+									}
+								});
+							}
 							ui.add_space(4.0);
 							widgets::section_label(ui, p, "Describe it for the AI");
 							let mut desc = c2.description.clone().unwrap_or_default();

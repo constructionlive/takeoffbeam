@@ -11,6 +11,7 @@ authors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+fs4 = { version = "0.13", features = ["sync"] }
 rust_xlsxwriter = { version = "0.101", default-features = false }
 
 [dev-dependencies]

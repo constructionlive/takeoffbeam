@@ -64,6 +64,9 @@ pub struct TakeoffApp {
 	set: Option<crate::set_panel::OpenSet>,
 	/// A slip-sheet being reviewed or applied.
 	slip: Option<crate::slipsheet::SlipReview>,
+	/// The app-wide price book (followed on disk) and its window.
+	pricebook: crate::pricebook_view::PriceBookStore,
+	pricebook_window: crate::pricebook_view::PriceBookWindow,
 }
 
 impl TakeoffApp {
@@ -89,6 +92,8 @@ impl TakeoffApp {
 			crash: None,
 			set: None,
 			slip: None,
+			pricebook: Default::default(),
+			pricebook_window: Default::default(),
 		};
 		app.apply_theme(ctx);
 		app.canvas.show_badges = app.settings.show_badges;
@@ -168,6 +173,7 @@ impl TakeoffApp {
 		let mut dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
 		dropped.extend(crate::open_files::take());
 		let mut images = Vec::new();
+		let mut sheets = Vec::new();
 		for f in dropped {
 			if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
 				self.open(f, &ctx);
@@ -175,7 +181,13 @@ impl TakeoffApp {
 				self.open_set(f, &ctx);
 			} else if crate::ai_panel::is_image_file(&f) {
 				images.push(f);
+			} else if crate::ai_panel::is_sheet_file(&f) {
+				sheets.push(f);
 			}
+		}
+		// Spreadsheets too (e.g. a price list for the AI to import).
+		if !sheets.is_empty() {
+			self.ai.attach_files(&sheets);
 		}
 		// Pictures go into the AI chat's next message.
 		if !images.is_empty() {
@@ -220,6 +232,9 @@ impl TakeoffApp {
 		}
 		self.dialogs(&ctx, &p);
 		self.set_windows(&ctx, &p);
+		if let Some(e) = self.pricebook_window.ui(&ctx, &mut self.pricebook, &p) {
+			self.toast(e, true);
+		}
 		self.ai.models_window(&ctx, &mut self.settings, &p);
 		self.crash_notice(&ctx, &p);
 		self.toasts(&ctx, &p);
@@ -290,6 +305,22 @@ impl TakeoffApp {
 	#[doc(hidden)]
 	pub fn debug_open_models(&mut self, tab: usize) {
 		self.ai.debug_open(tab);
+	}
+
+	#[doc(hidden)]
+	/// Read the price book from `path` instead of the config folder.
+	pub fn debug_pricebook_path(&mut self, path: PathBuf) {
+		self.pricebook = crate::pricebook_view::PriceBookStore::new(path);
+	}
+
+	#[doc(hidden)]
+	pub fn debug_open_pricebook(&mut self) {
+		self.pricebook_window.show();
+	}
+
+	#[doc(hidden)]
+	pub fn debug_attach_files(&mut self, paths: &[PathBuf]) {
+		self.ai.attach_files(paths);
 	}
 
 	#[doc(hidden)]

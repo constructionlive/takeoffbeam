@@ -19,6 +19,7 @@ pub mod model;
 pub mod normalize;
 pub mod numbering;
 pub mod pages;
+pub mod pricebook;
 pub mod set;
 pub mod sheets;
 pub mod sidecar;
