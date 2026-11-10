@@ -43,6 +43,17 @@ fn pump(h: &mut H, n: usize) {
 	}
 }
 
+/// Wait for the drawing to open; fail with the reason instead of clicking a blank canvas.
+fn wait_loaded(h: &mut H) {
+	let t = Instant::now();
+	while !app(h).debug_doc().is_some_and(|d| d.loaded || d.error.is_some()) && t.elapsed() < Duration::from_secs(20) {
+		h.step();
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	let d = app(h).debug_doc().expect("a drawing is open");
+	assert!(d.loaded, "drawing did not open after {:?}: {:?}", t.elapsed(), d.error);
+}
+
 fn click(h: &mut H, pos: Pos2) {
 	h.event(Event::PointerMoved(pos));
 	h.step();
@@ -94,11 +105,7 @@ fn tools_create_takeoff_items() {
 	pump(&mut h, 2);
 	let ctx = h.ctx.clone();
 	app(&mut h).open(copy.clone(), &ctx);
-	let t = Instant::now();
-	while !app(&mut h).debug_doc().is_some_and(|d| d.loaded) && t.elapsed() < Duration::from_secs(20) {
-		h.step();
-		std::thread::sleep(Duration::from_millis(20));
-	}
+	wait_loaded(&mut h);
 	pump(&mut h, 5);
 	let canvas = app(&mut h).debug_doc().unwrap().canvas_rect;
 	let c = canvas.center();
@@ -188,11 +195,7 @@ fn item_card_toggles_and_menu_opens() {
 	pump(&mut h, 2);
 	let ctx = h.ctx.clone();
 	app(&mut h).open(copy.clone(), &ctx);
-	let t = Instant::now();
-	while !app(&mut h).debug_doc().is_some_and(|d| d.loaded) && t.elapsed() < Duration::from_secs(20) {
-		h.step();
-		std::thread::sleep(Duration::from_millis(20));
-	}
+	wait_loaded(&mut h);
 	app(&mut h).debug_doc().unwrap().doc.lock().edit("t", |t| t.categories.push(Category::new("c9", "Area 1", "#4CC2FF", CategoryKind::Area)));
 	app(&mut h).debug_right_tab(0);
 	pump(&mut h, 4);
@@ -233,11 +236,7 @@ fn select_drag_box_selects_and_trackpad_pans() {
 	pump(&mut h, 2);
 	let ctx = h.ctx.clone();
 	app(&mut h).open(copy, &ctx);
-	let t = Instant::now();
-	while !app(&mut h).debug_doc().is_some_and(|d| d.loaded) && t.elapsed() < Duration::from_secs(20) {
-		h.step();
-		std::thread::sleep(Duration::from_millis(20));
-	}
+	wait_loaded(&mut h);
 	pump(&mut h, 5);
 	let c = app(&mut h).debug_doc().unwrap().canvas_rect.center();
 
@@ -293,11 +292,7 @@ fn follow_the_ai_switches_tab_and_zooms() {
 	let ctx = h.ctx.clone();
 	app(&mut h).open(a.clone(), &ctx);
 	app(&mut h).open(b.clone(), &ctx);
-	let t = Instant::now();
-	while !app(&mut h).debug_doc().is_some_and(|d| d.loaded) && t.elapsed() < Duration::from_secs(20) {
-		h.step();
-		std::thread::sleep(Duration::from_millis(20));
-	}
+	wait_loaded(&mut h);
 	pump(&mut h, 5);
 	assert_eq!(app(&mut h).debug_active_path(), Some(b.clone()));
 
@@ -349,11 +344,7 @@ fn markups_list_multi_select() {
 	pump(&mut h, 2);
 	let ctx = h.ctx.clone();
 	app(&mut h).open(copy, &ctx);
-	let t = Instant::now();
-	while !app(&mut h).debug_doc().is_some_and(|d| d.loaded) && t.elapsed() < Duration::from_secs(20) {
-		h.step();
-		std::thread::sleep(Duration::from_millis(20));
-	}
+	wait_loaded(&mut h);
 	pump(&mut h, 5);
 	let c = app(&mut h).debug_doc().unwrap().canvas_rect.center();
 	app(&mut h).debug_canvas().set_tool(Tool::Count);
@@ -419,11 +410,7 @@ fn ai_prompt_grows_with_its_text() {
 	pump(&mut h, 2);
 	let ctx = h.ctx.clone();
 	app(&mut h).open(copy, &ctx);
-	let t = Instant::now();
-	while !app(&mut h).debug_doc().is_some_and(|d| d.loaded) && t.elapsed() < Duration::from_secs(20) {
-		h.step();
-		std::thread::sleep(Duration::from_millis(20));
-	}
+	wait_loaded(&mut h);
 	app(&mut h).debug_right_tab(2);
 	pump(&mut h, 5);
 	let input = |h: &mut H| h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect();
@@ -457,11 +444,7 @@ fn menu_bar_opens() {
 	std::fs::copy(&pdf, &copy).unwrap();
 	let ctx = h.ctx.clone();
 	app(&mut h).open(copy, &ctx);
-	let t = Instant::now();
-	while !app(&mut h).debug_doc().is_some_and(|d| d.loaded) && t.elapsed() < Duration::from_secs(20) {
-		h.step();
-		std::thread::sleep(Duration::from_millis(20));
-	}
+	wait_loaded(&mut h);
 	for tab in [0, 1, 2] {
 		app(&mut h).debug_right_tab(tab);
 		pump(&mut h, 5);
@@ -497,11 +480,7 @@ fn ai_header_buttons_do_not_overlap_the_picker() {
 	pump(&mut h, 2);
 	let ctx = h.ctx.clone();
 	app(&mut h).open(copy, &ctx);
-	let t = Instant::now();
-	while !app(&mut h).debug_doc().is_some_and(|d| d.loaded) && t.elapsed() < Duration::from_secs(20) {
-		h.step();
-		std::thread::sleep(Duration::from_millis(20));
-	}
+	wait_loaded(&mut h);
 	app(&mut h).debug_right_tab(2);
 	pump(&mut h, 5);
 	let picker = h.get_by_label_contains("Model:").rect();
