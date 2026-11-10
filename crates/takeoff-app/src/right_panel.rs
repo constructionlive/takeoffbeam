@@ -29,6 +29,8 @@ pub struct RightPanel {
 	/// Search text in the Cost field's price book picker.
 	book_query: String,
 	pub spaces: crate::spaces::SpacesPanel,
+	/// The Price book button was clicked (the app opens the window).
+	pub open_pricebook: bool,
 }
 
 pub(crate) fn color_row(ui: &mut egui::Ui, current: &str) -> Option<String> {
@@ -241,6 +243,9 @@ impl RightPanel {
 		ui.horizontal(|ui| {
 			widgets::section_label(ui, p, "Takeoff items");
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+				if widgets::icon_button(ui, p, i::BOOK_OPEN, "Price book (⇧⌘B)", false).clicked() {
+					self.open_pricebook = true;
+				}
 				ui.menu_button(RichText::new(format!("{}  New", i::PLUS)).size(12.5), |ui| {
 					for (kind, label) in [(CategoryKind::Count, "Count item"), (CategoryKind::Length, "Length item"), (CategoryKind::Area, "Area item")] {
 						if ui.button(format!("{}  {label}", widgets::kind_icon(kind))).clicked() {

@@ -29,7 +29,9 @@ pub fn output_result(out: &ToolOutput) -> Value {
 	let mut content = vec![json!({ "type": "text", "text": out.text })];
 	for img in &out.images {
 		content.push(json!({ "type": "text", "text": img.caption }));
-		content.push(json!({ "type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&img.png), "mimeType": "image/png" }));
+		// Renders are PNG; photos read by read_file go as JPEG.
+		let mime = if img.png.starts_with(&[0xFF, 0xD8, 0xFF]) { "image/jpeg" } else { "image/png" };
+		content.push(json!({ "type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&img.png), "mimeType": mime }));
 	}
 	json!({ "content": content, "isError": false })
 }

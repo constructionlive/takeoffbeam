@@ -67,6 +67,9 @@ pub struct TakeoffApp {
 	/// The app-wide price book (followed on disk) and its window.
 	pricebook: crate::pricebook_view::PriceBookStore,
 	pricebook_window: crate::pricebook_view::PriceBookWindow,
+	/// An import went to the AI: the price book's generation then, to say
+	/// what changed once the AI's turn ends.
+	pricebook_import: Option<u64>,
 }
 
 impl TakeoffApp {
@@ -94,6 +97,7 @@ impl TakeoffApp {
 			slip: None,
 			pricebook: Default::default(),
 			pricebook_window: Default::default(),
+			pricebook_import: None,
 		};
 		app.apply_theme(ctx);
 		app.canvas.show_badges = app.settings.show_badges;
@@ -173,21 +177,31 @@ impl TakeoffApp {
 		let mut dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
 		dropped.extend(crate::open_files::take());
 		let mut images = Vec::new();
-		let mut sheets = Vec::new();
+		let mut files = Vec::new();
+		let mut prices = Vec::new();
+		// With the Price book window up, dropped files are price lists for it,
+		// except a PDF dropped outside it (a drawing, as always).
+		let pricebook = self.pricebook_window.open;
+		let on_pricebook = pricebook && ctx.input(|i| i.pointer.latest_pos()).zip(self.pricebook_window.rect).is_some_and(|(at, r)| r.contains(at));
 		for f in dropped {
-			if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+			let pdf = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+			if pricebook && (on_pricebook || !pdf) && !takeoff_core::set::is_set_file(&f) {
+				prices.push(f);
+			} else if pdf {
 				self.open(f, &ctx);
 			} else if takeoff_core::set::is_set_file(&f) {
 				self.open_set(f, &ctx);
 			} else if crate::ai_panel::is_image_file(&f) {
 				images.push(f);
-			} else if crate::ai_panel::is_sheet_file(&f) {
-				sheets.push(f);
+			} else {
+				files.push(f);
 			}
 		}
-		// Spreadsheets too (e.g. a price list for the AI to import).
-		if !sheets.is_empty() {
-			self.ai.attach_files(&sheets);
+		self.pricebook_window.request_import(prices);
+		// Any other file goes to the AI chat's next message (e.g. a price list
+		// or a quote for it to read).
+		if !files.is_empty() {
+			self.ai.attach_files(&files);
 		}
 		// Pictures go into the AI chat's next message.
 		if !images.is_empty() {
@@ -232,12 +246,76 @@ impl TakeoffApp {
 		}
 		self.dialogs(&ctx, &p);
 		self.set_windows(&ctx, &p);
+		self.pricebook_window.set_ai_busy(self.ai.busy());
 		if let Some(e) = self.pricebook_window.ui(&ctx, &mut self.pricebook, &p) {
 			self.toast(e, true);
 		}
+		self.pricebook_action(&ctx);
+		self.pricebook_import_done();
 		self.ai.models_window(&ctx, &mut self.settings, &p);
 		self.crash_notice(&ctx, &p);
 		self.toasts(&ctx, &p);
+	}
+
+	// ── Price book → AI ─────────────────────────────────────────────────
+
+	/// Picked or dropped price files go to the AI as a message of their own
+	/// (the AI panel opens on it); or the window's way out of a blocked import.
+	fn pricebook_action(&mut self, ctx: &egui::Context) {
+		use crate::pricebook_view::PriceBookAction;
+		let Some(action) = self.pricebook_window.take_action() else { return };
+		match action {
+			PriceBookAction::Import(files) => {
+				let r = self.import_prices(&files);
+				self.pricebook_window.import_result(files, r);
+			}
+			PriceBookAction::ChooseModel => {
+				self.ai.models_open = true;
+			}
+			PriceBookAction::OpenDrawing => self.open_dialog(ctx),
+		}
+	}
+
+	/// Once the import's turn is over, say what it did to the price book.
+	fn pricebook_import_done(&mut self) {
+		let Some(before) = self.pricebook_import else { return };
+		if self.ai.busy() {
+			return;
+		}
+		self.pricebook_import = None;
+		self.pricebook.refresh(true);
+		if self.pricebook.generation() != before && self.pricebook.error.is_none() {
+			let n = self.pricebook.book().entries.len();
+			self.toast(format!("Price book updated: {n} entr{} · ⇧⌘B to open", if n == 1 { "y" } else { "ies" }), false);
+		} else {
+			self.toast("The AI finished; the price book didn't change", false);
+		}
+	}
+
+	/// Sends `files` to the AI to import into the price book.
+	pub fn import_prices(&mut self, files: &[PathBuf]) -> Result<(), crate::pricebook_view::ImportBlocked> {
+		use crate::ai_panel::SeedError;
+		use crate::pricebook_view::{import_message, ImportBlocked};
+		let files: Vec<PathBuf> = files.iter().filter(|f| !f.is_dir()).map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())).collect();
+		if files.is_empty() {
+			return Ok(());
+		}
+		// The chat lives in a drawing, and needs one loaded.
+		let Some(doc) = self.docs.get(self.active).filter(|d| d.loaded) else { return Err(ImportBlocked::NoDrawing) };
+		let r = self.ai.send_seeded(import_message(&files), &files, doc, &mut self.settings);
+		match r {
+			Ok(()) => {
+				// Show the conversation, so the estimator can follow and answer.
+				self.settings.right_panel = true;
+				self.right.tab = 2;
+				self.pricebook.refresh(true);
+				self.pricebook_import = Some(self.pricebook.generation());
+				Ok(())
+			}
+			Err(SeedError::Busy) => Err(ImportBlocked::Busy),
+			Err(SeedError::NoModel) => Err(ImportBlocked::NoModel),
+			Err(SeedError::Failed(e)) => Err(ImportBlocked::Failed(e)),
+		}
 	}
 
 	// ── Canvas requests ─────────────────────────────────────────────────
@@ -316,6 +394,17 @@ impl TakeoffApp {
 	#[doc(hidden)]
 	pub fn debug_open_pricebook(&mut self) {
 		self.pricebook_window.show();
+	}
+
+	#[doc(hidden)]
+	/// Files dropped on the Price book window (as if dragged there).
+	pub fn debug_drop_on_pricebook(&mut self, files: Vec<PathBuf>) {
+		self.pricebook_window.request_import(files);
+	}
+
+	#[doc(hidden)]
+	pub fn debug_pricebook_blocked(&self) -> Option<crate::pricebook_view::ImportBlocked> {
+		self.pricebook_window.blocked().cloned()
 	}
 
 	#[doc(hidden)]

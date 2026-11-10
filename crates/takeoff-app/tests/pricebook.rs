@@ -122,7 +122,8 @@ fn window_opens_from_the_file_menu_and_follows_the_file() {
 	click(&mut h, item);
 	pump(&mut h, 4);
 	assert!(h.query_by_label_contains("The price book is empty").is_some(), "empty state");
-	assert!(h.query_by_label_contains("import prices from").is_some(), "empty state says how to import");
+	assert!(h.query_by_label_contains("Drop a price list here").is_some(), "empty state says how to import");
+	assert_eq!(h.query_all_by_label_contains("Import from file…").count(), 2, "import button in the header and the empty state");
 
 	// The AI imports while the window is open.
 	import(&path, vec![row("E-100", "Duplex receptacle", "EA", 12.5, 30.0), row("E-200", "EMT conduit 3/4", "LF", 2.0, 4.0)]);
@@ -197,8 +198,53 @@ fn item_cost_is_picked_from_the_book_and_updated() {
 	click(&mut h, unlink);
 	let c = cat(&mut h);
 	assert_eq!((c.unit_cost, c.chest_item_id), (Some(50.0), None));
+
+	// The takeoff list's header opens the price book.
+	let book = h.get_by_label("Price book (⇧⌘B)").rect().center();
+	click(&mut h, book);
+	assert!(h.query_by_label_contains("2 entries").is_some(), "window opened from the Takeoff panel");
 	if let Some(d) = app(&mut h).debug_doc() {
 		d.doc.lock().mark_saved();
 	}
+	std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn dropped_files_go_to_the_ai_or_the_window_says_why_not() {
+	use takeoff_app::pricebook_view::ImportBlocked;
+	let dir = temp_dir("seed");
+	let path = pricebook::path_in(&dir);
+	let list = dir.join("supplier quote.pdf");
+	std::fs::write(&list, b"%PDF-1.4").unwrap();
+	let mut h = harness(path);
+	pump(&mut h, 2);
+	// ⇧⌘B opens the window.
+	h.event(Event::Key { key: egui::Key::B, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND | Modifiers::SHIFT });
+	pump(&mut h, 3);
+	assert!(h.query_by_label_contains("The price book is empty").is_some(), "⇧⌘B opens the price book");
+
+	// No drawing open: the chat has nowhere to run, and the window says so.
+	app(&mut h).debug_drop_on_pricebook(vec![list.clone()]);
+	pump(&mut h, 3);
+	assert_eq!(app(&mut h).debug_pricebook_blocked(), Some(ImportBlocked::NoDrawing));
+	assert!(h.query_all_by_label_contains("Open a drawing").count() >= 1, "notice in the window");
+	assert!(h.query_by_label_contains("Try again").is_some());
+
+	// A drawing, but no model chosen: it says so and offers the AI settings.
+	let copy = dir.join("plan.pdf");
+	std::fs::copy(fixture_pdf(), &copy).unwrap();
+	let ctx = h.ctx.clone();
+	app(&mut h).open(copy, &ctx);
+	let t = Instant::now();
+	while !app(&mut h).debug_doc().is_some_and(|d| d.loaded) && t.elapsed() < Duration::from_secs(20) {
+		h.step();
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	app(&mut h).debug_open_pricebook();
+	pump(&mut h, 2);
+	let again = h.get_by_label_contains("Try again").rect().center();
+	click(&mut h, again);
+	assert_eq!(app(&mut h).debug_pricebook_blocked(), Some(ImportBlocked::NoModel));
+	assert!(h.query_by_label_contains("AI settings…").is_some());
 	std::fs::remove_dir_all(dir).ok();
 }

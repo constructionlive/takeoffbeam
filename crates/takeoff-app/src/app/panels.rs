@@ -62,6 +62,9 @@ impl TakeoffApp {
 						if let Some(d) = self.docs.get_mut(active) {
 							self.right.takeoff(ui, d, &mut self.canvas, &mut self.settings, &mut self.pricebook, p);
 						}
+						if std::mem::take(&mut self.right.open_pricebook) {
+							self.pricebook_window.show();
+						}
 					}
 					1 => {
 						if let Some(d) = self.docs.get_mut(active) {

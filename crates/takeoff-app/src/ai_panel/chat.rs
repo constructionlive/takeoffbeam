@@ -240,14 +240,13 @@ impl AiPanel {
 			}
 			if ui
 				.small_button(format!("{} Add file", i::FILE_PLUS))
-				.on_hover_text(format!("Add photos, screenshots or spreadsheets (e.g. a price list to import) to your message. You can also drop files on the window, or copy a picture and press {} in the message box.", if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" }))
+				.on_hover_text(format!("Add any file to your message: photos, screenshots, spreadsheets, PDF quotes, documents… The AI reads them with its file tools. You can also drop files on the window, or copy a picture and press {} in the message box.", if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" }))
 				.clicked()
 			{
-				let all: Vec<&str> = IMAGE_EXTS.iter().chain(SHEET_EXTS).copied().collect();
-				let picked = rfd::FileDialog::new().add_filter("Images and spreadsheets", &all).add_filter("Images", IMAGE_EXTS).add_filter("Spreadsheets", SHEET_EXTS).set_title("Add files to your message").pick_files();
-				if let Some(files) = picked {
-					let (sheets, images): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|f| is_sheet_file(f));
-					self.attach_files(&sheets);
+				if let Some(files) = pick_any_files("Add files to your message") {
+					// Pictures go in as images (as before); everything else by path.
+					let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|f| is_image_file(f));
+					self.attach_files(&others);
 					if !images.is_empty() {
 						self.attach_image_files(&images);
 					}
@@ -270,7 +269,7 @@ impl AiPanel {
 			ui.horizontal_wrapped(|ui| {
 				for (k, f) in self.attached_files.iter().enumerate() {
 					let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-					chip(ui, p, &format!("{} {name}", i::FILE_SPREADSHEET)).on_hover_text(f.display().to_string());
+					chip(ui, p, &format!("{} {name}", file_icon(f))).on_hover_text(f.display().to_string());
 					if ui.small_button(i::X).on_hover_text("Remove").clicked() {
 						remove = Some(k);
 					}
@@ -469,6 +468,21 @@ pub(super) fn image_strip(ui: &mut egui::Ui, p: &Palette, images: &[UserImage], 
 	remove
 }
 
+/// A file picker for any type of file, with the common kinds as filters.
+pub fn pick_any_files(title: &str) -> Option<Vec<PathBuf>> {
+	let dialog = rfd::FileDialog::new().set_title(title);
+	// macOS merges every filter into one allowed list (there is no switching
+	// between them), so any filter would restrict the types: none there.
+	#[cfg(not(target_os = "macos"))]
+	let dialog = dialog
+		.add_filter("All files", &["*"])
+		.add_filter("Spreadsheets", SHEET_EXTS)
+		.add_filter("PDF", &["pdf"])
+		.add_filter("Images", PICTURE_EXTS)
+		.add_filter("Documents", DOC_EXTS);
+	dialog.pick_files()
+}
+
 pub(super) fn chip(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
 	egui::Frame::new()
 		.fill(p.hover)
@@ -500,7 +514,7 @@ pub(super) fn user_bubble(ui: &mut egui::Ui, p: &Palette, text: &str) {
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
 			for f in files.iter().rev() {
 				let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-				chip(ui, p, &format!("{} {name}", i::FILE_SPREADSHEET)).on_hover_text(f.display().to_string());
+				chip(ui, p, &format!("{} {name}", file_icon(f))).on_hover_text(f.display().to_string());
 			}
 		});
 	}

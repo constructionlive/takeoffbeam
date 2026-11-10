@@ -264,7 +264,7 @@ impl TakeoffApp {
 					self.export_json();
 				}
 			});
-			if ui.button(format!("{}  Price book…", i::BOOK_OPEN)).on_hover_text("Unit prices for estimating, imported by the AI from Excel or CSV").clicked() {
+			if ui.button(format!("{}  Price book…    ⇧⌘B", i::BOOK_OPEN)).on_hover_text("Unit prices for estimating: drop a price list (Excel, CSV, PDF quote, photo…) and the AI imports it").clicked() {
 				ui.close();
 				self.pricebook_window.show();
 			}
@@ -648,6 +648,9 @@ impl TakeoffApp {
 		if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::J))) {
 			self.toggle_ai();
 			ctx.memory_mut(|m| m.request_focus(egui::Id::new("ai-input")));
+		}
+		if ctx.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::B))) {
+			self.pricebook_window.show();
 		}
 		if self.docs.is_empty() {
 			return;

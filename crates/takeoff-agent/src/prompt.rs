@@ -83,7 +83,14 @@ Save as you go: each map_add is written at once and the estimator's graph fills 
 
 # Pricing
 
-The estimator has one price book shared by every drawing. To import pricing from a spreadsheet: read_spreadsheet first (page through with offset; check every sheet that holds prices), find the header row and map the columns: code, description, unit, and the price per unit as material, labor and/or total (installed). Leave total out when the sheet only splits material and labor. Keep units as printed (EA, LF, SF, SY, CY, LS…), but fix obvious variants and drop rows that are headings, subtotals or blank. Prices are per one unit: a column priced per 100 LF or per 1000 SF is divided first. Send import_prices in batches (at most 500 rows a call) and report what was added, updated and skipped. Then offer to price the takeoff: match each takeoff item to an entry by name and unit with find_prices, show the matches you are unsure of, and apply_prices. An entry priced per a unit that does not fit the item (SF for a count) is refused; never force one. After a re-import, apply_prices with sync: true refreshes the items already linked.
+The estimator has one price book shared by every drawing. To import pricing from a file (a dropped or attached file, or "Import pricing from the attached file: <path>"), whatever its type (spreadsheet, PDF price list or supplier quote, Word document, text, a photo or scan of a price list):
+1. read_file it. Page through all of it: offset for spreadsheet rows and text lines, page for PDF pages; check every sheet that holds prices. A scanned page or a picture comes back as an image: read the rows off it, and leave out any figure you cannot read clearly.
+2. Find the item rows and what each column holds: code, description, unit, material, labor, total (installed), supplier, trade. In a PDF the columns are lined up with spaces; a description can wrap onto the next line. Leave out headings, subtotals, totals, tax, freight, terms and blank rows. The supplier is often the letterhead or the quote's sender; the trade is often a section heading.
+3. Normalize: prices are per ONE unit (a price per 100 LF or per 1000 SF is divided first; an extended amount is divided by its quantity only when the quantity and unit are printed on that row). Units as short codes: EA (each, ea., pcs), LF (lin ft, ft), SF (sq ft, ft²), SY, CY, m, m², m³, LS. Leave total out when only material and labor are given.
+4. Never invent a price. A lump sum, allowance, "by others", "TBD" or a row with no unit is not a unit price: leave it out and list it in your report.
+5. import_prices in batches of at most 500 rows, source = the file's name.
+6. Report what was added, updated and skipped (and the rows you left out and why), then ask whether to price the current drawing's takeoff items from the book.
+To price the takeoff: match each takeoff item to an entry by name and unit with find_prices, show the matches you are unsure of, and apply_prices. An entry priced per a unit that does not fit the item (SF for a count) is refused; never force one. After a re-import, apply_prices with sync: true refreshes the items already linked.
 
 # Style
 

@@ -136,7 +136,72 @@ pub fn entry_breakdown(e: &PriceEntry) -> String {
 	parts.join(" · ")
 }
 
-pub const EMPTY_HINT: &str = "Import unit prices from Excel or CSV by asking the AI (⌘J), e.g. “import prices from ~/Downloads/prices.xlsx”. You can also attach the spreadsheet to your message.";
+pub const EMPTY_HINT: &str = "Drop a price list here (Excel, CSV, PDF quote, photo…) or click Import. The AI reads it and fills the price book.";
+
+/// The item Cost picker has no Import button: point to the window.
+pub const PICKER_EMPTY_HINT: &str =
+	"Open File → Price book… and drop a price list there (Excel, CSV, PDF quote, photo…). The AI reads it and fills the price book.";
+
+// ── Import through the AI ───────────────────────────────────────────────
+
+/// What the AI is asked to do with the files (sent with the message, not
+/// shown in the chat; the file lines follow it).
+pub const IMPORT_INSTRUCTION: &str = "Import pricing from the attached file(s) into the price book. Read each file with read_file, extract item prices, import them with import_prices, then summarize and ask whether to apply them to this drawing's items.";
+
+/// What the estimator sees: "Import pricing from supplier.xlsx".
+pub fn import_title(files: &[PathBuf]) -> String {
+	let name = |f: &PathBuf| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
+	match files {
+		[] => "Import pricing".into(),
+		[a] => format!("Import pricing from {}", name(a)),
+		[a, b] => format!("Import pricing from {} and {}", name(a), name(b)),
+		[a, rest @ ..] => format!("Import pricing from {} and {} more files", name(a), rest.len()),
+	}
+}
+
+/// The message to send for importing `files`: the visible line, then the
+/// instruction for the AI. The chat adds a line naming each attached file.
+pub fn import_message(files: &[PathBuf]) -> String {
+	format!("{}\n\n{IMPORT_INSTRUCTION}", import_title(files))
+}
+
+/// Why an import couldn't go to the AI; the window says so, with a way out.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportBlocked {
+	/// The chat works in a drawing, and none is open.
+	NoDrawing,
+	/// No AI model is set up.
+	NoModel,
+	/// The AI is working on another message.
+	Busy,
+	/// The AI couldn't start (its reason).
+	Failed(String),
+}
+
+impl ImportBlocked {
+	pub fn message(&self) -> String {
+		match self {
+			Self::NoDrawing => "The AI works inside a drawing. Open a drawing (PDF) first, then import again.".into(),
+			Self::NoModel => {
+				"The AI isn't set up yet. Choose a model (on this computer, construction.live, or your Claude / ChatGPT subscription), then import again."
+					.into()
+			}
+			Self::Busy => "The AI is still working on another message. Let it finish (or stop it in the AI panel), then import again.".into(),
+			Self::Failed(e) => format!("The AI couldn't start: {e}"),
+		}
+	}
+}
+
+/// What the window asks the app to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PriceBookAction {
+	/// Send these files to the AI to import.
+	Import(Vec<PathBuf>),
+	/// Open the AI model settings.
+	ChooseModel,
+	/// Show the open-drawing dialog.
+	OpenDrawing,
+}
 
 // ── Window ──────────────────────────────────────────────────────────────
 
@@ -164,11 +229,31 @@ pub struct PriceBookWindow {
 	/// Indices into the book's entries, for (query, sort, generation).
 	shown: Vec<usize>,
 	shown_for: Option<(String, SortBy, bool, u64)>,
+	/// For the app, after [`Self::ui`].
+	action: Option<PriceBookAction>,
+	/// The last import that couldn't go to the AI, and its files (to try again).
+	blocked: Option<(ImportBlocked, Vec<PathBuf>)>,
+	/// An import went to the AI; true until its turn ends.
+	importing: bool,
+	/// Where the window was last frame (files dropped on it are imported).
+	pub rect: Option<egui::Rect>,
 }
 
 impl Default for PriceBookWindow {
 	fn default() -> Self {
-		Self { open: false, just_opened: false, query: String::new(), sort: SortBy::Relevance, ascending: true, shown: Vec::new(), shown_for: None }
+		Self {
+			open: false,
+			just_opened: false,
+			query: String::new(),
+			sort: SortBy::Relevance,
+			ascending: true,
+			shown: Vec::new(),
+			shown_for: None,
+			action: None,
+			blocked: None,
+			importing: false,
+			rect: None,
+		}
 	}
 }
 
@@ -176,6 +261,80 @@ impl PriceBookWindow {
 	pub fn show(&mut self) {
 		self.open = true;
 		self.just_opened = true;
+	}
+
+	/// What the estimator asked for in the window, if anything.
+	pub fn take_action(&mut self) -> Option<PriceBookAction> {
+		self.action.take()
+	}
+
+	/// Import these files (picked or dropped).
+	pub fn request_import(&mut self, files: Vec<PathBuf>) {
+		if !files.is_empty() {
+			self.action = Some(PriceBookAction::Import(files));
+		}
+	}
+
+	/// How the import the app tried went. Sent: the window closes, so the AI
+	/// panel working on it is in view. Not sent: it says why, and stays.
+	pub fn import_result(&mut self, files: Vec<PathBuf>, r: Result<(), ImportBlocked>) {
+		match r {
+			Ok(()) => {
+				self.blocked = None;
+				self.importing = true;
+				self.open = false;
+			}
+			Err(b) => self.blocked = Some((b, files)),
+		}
+	}
+
+	/// The notice shown for a blocked import, if any.
+	pub fn blocked(&self) -> Option<&ImportBlocked> {
+		self.blocked.as_ref().map(|(b, _)| b)
+	}
+
+	/// Keep the "Importing via AI…" line up only while the AI is working.
+	pub fn set_ai_busy(&mut self, busy: bool) {
+		self.importing &= busy;
+	}
+
+	/// The "Couldn't import" notice: why, and a way out.
+	fn blocked_notice(&mut self, ui: &mut egui::Ui, p: &Palette) {
+		let Some((b, files)) = &self.blocked else { return };
+		let mut dismiss = false;
+		egui::Frame::new().fill(p.hover).corner_radius(4).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+			ui.horizontal_wrapped(|ui| {
+				ui.label(RichText::new(format!("{}  {}", i::CIRCLE_ALERT, b.message())).size(12.0).color(p.text));
+				match b {
+					ImportBlocked::NoModel | ImportBlocked::Failed(_) => {
+						if ui.small_button(format!("{}  AI settings…", i::SETTINGS)).clicked() {
+							self.action = Some(PriceBookAction::ChooseModel);
+						}
+					}
+					ImportBlocked::NoDrawing => {
+						if ui.small_button(format!("{}  Open drawing…", i::FOLDER_OPEN)).clicked() {
+							self.action = Some(PriceBookAction::OpenDrawing);
+						}
+					}
+					ImportBlocked::Busy => {}
+				}
+				if ui.small_button(format!("{}  Try again", i::REFRESH_CW)).on_hover_text(import_title(files)).clicked() {
+					self.action = Some(PriceBookAction::Import(files.clone()));
+				}
+				if ui.small_button(i::X).on_hover_text("Dismiss").clicked() {
+					dismiss = true;
+				}
+			});
+		});
+		if dismiss {
+			self.blocked = None;
+		}
+	}
+
+	fn pick_and_import(&mut self) {
+		if let Some(files) = crate::ai_panel::pick_any_files("Import prices from…") {
+			self.request_import(files);
+		}
 	}
 
 	fn update_shown(&mut self, store: &PriceBookStore) {
@@ -220,7 +379,8 @@ impl PriceBookWindow {
 		self.update_shown(store);
 		let mut open = self.open;
 		let mut delete = None;
-		egui::Window::new(RichText::new(format!("{}  Price book", i::BOOK_OPEN)).font(theme::semibold(14.0)))
+		let dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
+		let shown = egui::Window::new(RichText::new(format!("{}  Price book", i::BOOK_OPEN)).font(theme::semibold(14.0)))
 			.id(egui::Id::new("pricebook-window"))
 			.open(&mut open)
 			.default_size([960.0, 560.0])
@@ -238,6 +398,13 @@ impl PriceBookWindow {
 							.desired_width(320.0)
 							.id(egui::Id::new("pricebook-search")),
 					);
+					if ui
+						.button(format!("{}  Import from file…", i::UPLOAD))
+						.on_hover_text("Pick a price list (Excel, CSV, PDF quote, photo…): the AI reads it and adds the prices here. You can also drop files on this window.")
+						.clicked()
+					{
+						self.pick_and_import();
+					}
 					let n = self.shown.len();
 					widgets::hint(ui, p, &if n == total { format!("{total} entries") } else { format!("{n} of {total} entries") });
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -253,9 +420,21 @@ impl PriceBookWindow {
 				if let Some(e) = &store.error {
 					ui.label(RichText::new(format!("{}  Couldn't read the price book: {e}", i::CIRCLE_ALERT)).size(12.0).color(p.danger));
 				}
+				self.blocked_notice(ui, p);
+				if self.importing {
+					ui.horizontal(|ui| {
+						ui.spinner();
+						widgets::hint(ui, p, "Importing via AI… new prices show up here as they're added. Follow along in the AI panel.");
+					});
+				}
 				ui.add_space(4.0);
 				if total == 0 {
 					widgets::empty_state(ui, p, i::BOOK_OPEN, "The price book is empty", EMPTY_HINT);
+					ui.vertical_centered(|ui| {
+						if widgets::primary_button(ui, p, &format!("{}  Import from file…", i::UPLOAD)).clicked() {
+							self.pick_and_import();
+						}
+					});
 					return;
 				}
 				if self.shown.is_empty() {
@@ -264,6 +443,15 @@ impl PriceBookWindow {
 				}
 				delete = self.table(ui, store.book(), p);
 			});
+		self.rect = shown.as_ref().map(|r| r.response.rect);
+		if let Some(r) = self.rect.filter(|_| dragging && open) {
+			// Files held over the app while the window is up are for it.
+			let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("pricebook-drop")));
+			painter.rect_filled(r, 6.0, p.accent.gamma_multiply(0.12));
+			painter.rect_stroke(r, 6.0, egui::Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+			painter.text(r.center(), egui::Align2::CENTER_CENTER, "Drop to import prices", theme::semibold(15.0), p.text);
+			ctx.request_repaint();
+		}
 		self.open = open;
 		delete.and_then(|id| store.delete(&id).err()).map(|e| format!("Couldn't delete the entry: {e}"))
 	}
@@ -384,7 +572,7 @@ pub fn picker(ui: &mut egui::Ui, store: &mut PriceBookStore, query: &mut String,
 	let book = store.book();
 	if book.entries.is_empty() {
 		ui.label(RichText::new("The price book is empty").font(theme::semibold(12.5)));
-		ui.add(egui::Label::new(RichText::new(EMPTY_HINT).size(12.0).color(p.text2)).wrap());
+		ui.add(egui::Label::new(RichText::new(PICKER_EMPTY_HINT).size(12.0).color(p.text2)).wrap());
 		return None;
 	}
 	ui.add(egui::TextEdit::singleline(query).hint_text("Search the price book").desired_width(f32::INFINITY).id(egui::Id::new("pricebook-pick-search")));
@@ -495,6 +683,62 @@ mod tests {
 		std::fs::write(&f, "ab").unwrap();
 		assert_ne!(Some(a), file_stamp(&f));
 		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn import_message_shows_names_and_tells_the_ai_what_to_do() {
+		use crate::ai_panel::{split_file_notes, with_file_notes};
+		let dir = std::env::temp_dir().join(format!("takeoff-pbseed-{}", takeoff_core::model::new_id("t")));
+		let sheet = dir.join("supplier.xlsx");
+		let quote = dir.join("quote 12.pdf");
+		let photo = dir.join("shelf.jpg");
+
+		// One file: the visible line names it; the instruction and the path go to the AI only.
+		let text = import_message(std::slice::from_ref(&sheet));
+		let sent = with_file_notes(&text, std::slice::from_ref(&sheet));
+		assert!(sent.starts_with("Import pricing from supplier.xlsx\n\n"));
+		assert!(sent.contains(IMPORT_INSTRUCTION));
+		assert!(sent.contains(&format!("Attached file: {} (read it with read_file)", sheet.display())));
+		assert!(!sent.contains("read_spreadsheet"), "the old spreadsheet-only tool is gone");
+		assert_eq!(split_file_notes(&sent), ("Import pricing from supplier.xlsx".to_string(), vec![sheet.clone()]));
+
+		// Several files, of any type: one message, a line each, in order.
+		let files = vec![sheet.clone(), quote.clone(), photo.clone()];
+		let sent = with_file_notes(&import_message(&files), &files);
+		assert_eq!(sent.matches("Attached file: ").count(), 3);
+		assert_eq!(sent.matches(IMPORT_INSTRUCTION).count(), 1);
+		let (shown, named) = split_file_notes(&sent);
+		assert_eq!(shown, "Import pricing from supplier.xlsx and 2 more files");
+		assert_eq!(named, files);
+		assert_eq!(import_title(&files[..2]), "Import pricing from supplier.xlsx and quote 12.pdf");
+
+		// Pictures also go to the model as images; everything goes by path.
+		let images: Vec<&PathBuf> = files.iter().filter(|f| crate::ai_panel::is_image_file(f)).collect();
+		assert_eq!(images, vec![&photo]);
+		assert!(!crate::ai_panel::is_image_file(&quote) && !crate::ai_panel::is_image_file(&sheet));
+	}
+
+	#[test]
+	fn a_blocked_import_can_be_tried_again() {
+		let mut w = PriceBookWindow::default();
+		let files = vec![PathBuf::from("/tmp/x/prices.csv")];
+		w.request_import(files.clone());
+		assert_eq!(w.take_action(), Some(PriceBookAction::Import(files.clone())));
+		assert_eq!(w.take_action(), None);
+		w.show();
+		w.import_result(files.clone(), Err(ImportBlocked::NoModel));
+		assert_eq!(w.blocked(), Some(&ImportBlocked::NoModel));
+		assert!(w.open, "a blocked import keeps the window up, with its notice");
+		assert!(ImportBlocked::NoDrawing.message().contains("Open a drawing"));
+		w.import_result(files, Ok(()));
+		assert!(w.blocked().is_none() && w.importing);
+		assert!(!w.open, "sent: the window closes so the AI panel is in view");
+		w.set_ai_busy(true);
+		assert!(w.importing);
+		w.set_ai_busy(false);
+		assert!(!w.importing, "the indicator ends with the turn");
+		w.request_import(vec![]);
+		assert_eq!(w.take_action(), None, "nothing picked: nothing to do");
 	}
 
 	#[test]

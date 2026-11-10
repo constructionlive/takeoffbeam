@@ -115,6 +115,25 @@ enum CloudFlow {
 	Failed(String),
 }
 
+/// The composer's attachments, set aside while a seeded message goes out.
+#[derive(Default)]
+struct Held {
+	files: Vec<PathBuf>,
+	images: Vec<UserImage>,
+	views: Vec<ViewAttachment>,
+}
+
+/// Why a seeded message (see [`AiPanel::send_seeded`]) didn't go out.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SeedError {
+	/// A turn is running (or waiting for the model to load).
+	Busy,
+	/// No model chosen, and none could be picked automatically.
+	NoModel,
+	/// The turn couldn't start (the reason, as the chat shows it).
+	Failed(String),
+}
+
 pub struct AiPanel {
 	/// The other open tabs, set by the app each frame; the agent can switch to them.
 	pub others: Vec<takeoff_agent::tools::OtherDrawing>,
@@ -122,9 +141,12 @@ pub struct AiPanel {
 	attached: Vec<ViewAttachment>,
 	/// Pictures added to the message being written (file, drop or paste).
 	attached_images: Vec<UserImage>,
-	/// Files (spreadsheets) attached to the message being written, at their
-	/// own paths; the message names them for the AI to read.
+	/// Files (any type) attached to the message being written, at their own
+	/// paths; the message names them for the AI to read.
 	attached_files: Vec<PathBuf>,
+	/// What was in the composer when a message was sent for the estimator
+	/// (Price book → Import): put back once that message has started.
+	held: Option<Held>,
 	/// Why the last picture could not be added.
 	image_error: Option<String>,
 	/// A V key press reached us since the last release (so a release without
@@ -180,6 +202,7 @@ impl AiPanel {
 			attached: Vec::new(),
 			attached_images: Vec::new(),
 			attached_files: Vec::new(),
+			held: None,
 			image_error: None,
 			v_pressed_seen: false,
 			last_text_paste: None,
@@ -475,6 +498,61 @@ impl AiPanel {
 		}
 	}
 
+	/// Send a message the app wrote for the estimator, with `files` attached
+	/// (pictures also go in as images, so a model that can see gets them).
+	/// Whatever the estimator had attached in the composer stays there for
+	/// their own next message.
+	pub fn send_seeded(&mut self, text: String, files: &[PathBuf], doc: &OpenDoc, settings: &mut Settings) -> Result<(), SeedError> {
+		if self.busy() {
+			return Err(SeedError::Busy);
+		}
+		self.auto_pick_model(settings);
+		if settings.model.is_empty() {
+			return Err(SeedError::NoModel);
+		}
+		self.restore_held();
+		self.held = Some(Held {
+			files: std::mem::take(&mut self.attached_files),
+			images: std::mem::take(&mut self.attached_images),
+			views: std::mem::take(&mut self.attached),
+		});
+		let image_error = self.image_error.take();
+		self.attach_files(files);
+		let images: Vec<PathBuf> = files.iter().filter(|f| is_image_file(f)).cloned().collect();
+		self.attach_image_files(&images);
+		// A picture that couldn't be decoded still goes by its path.
+		self.image_error = self.image_error.take().or(image_error);
+		self.live.error = None;
+		self.send(text, doc, &*settings);
+		if self.turn.is_some() || self.queued.is_some() {
+			if self.queued.is_none() {
+				self.restore_held();
+			}
+			return Ok(());
+		}
+		// Didn't start: drop what was attached for it, give the composer back.
+		self.attached_files.clear();
+		self.attached_images.clear();
+		self.restore_held();
+		Err(SeedError::Failed(self.live.error.clone().unwrap_or_else(|| "The AI couldn't start.".into())))
+	}
+
+	/// Puts the composer's own attachments back (after a seeded message went out).
+	fn restore_held(&mut self) {
+		let Some(h) = self.held.take() else { return };
+		for f in h.files {
+			if !self.attached_files.contains(&f) {
+				self.attached_files.push(f);
+			}
+		}
+		self.attached_images.extend(h.images);
+		for v in h.views {
+			if !self.attached.contains(&v) {
+				self.attached.push(v);
+			}
+		}
+	}
+
 	fn cache(settings: &Settings) -> CacheType {
 		if settings.kv_q8 { CacheType::Q8_0 } else { CacheType::F16 }
 	}
@@ -642,6 +720,9 @@ impl AiPanel {
 				self.queued = None;
 			}
 		}
+		if self.queued.is_none() {
+			self.restore_held();
+		}
 		let Some(turn) = &self.turn else { return };
 		let mut finished = false;
 		let mut disconnected = false;
@@ -723,10 +804,11 @@ impl AiPanel {
 
 	// ── Pictures in the message ─────────────────────────────────────────
 
-	/// Attach spreadsheets (picked, or dropped on the window) to the message
-	/// being written; anything else is ignored.
+	/// Attach files of any type (picked, or dropped on the window) to the
+	/// message being written; the AI reads them with `read_file`. Folders
+	/// are skipped.
 	pub fn attach_files(&mut self, paths: &[PathBuf]) {
-		for path in paths.iter().filter(|p| is_sheet_file(p)) {
+		for path in paths.iter().filter(|p| !p.is_dir()) {
 			let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
 			if !self.attached_files.contains(&path) {
 				self.attached_files.push(path);
@@ -824,7 +906,7 @@ fn past_chats(pdf: &std::path::Path) -> Vec<PastChat> {
 			let saved_ms = file.file_stem()?.to_str()?.parse().ok()?;
 			let chat: ChatSession = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
 			let t = chat.transcript();
-			let title = t.iter().find(|e| e.role == Role::User).map(|e| e.text.clone()).unwrap_or_else(|| "Conversation".into());
+			let title = t.iter().find(|e| e.role == Role::User).map(|e| split_file_notes(&e.text).0).unwrap_or_else(|| "Conversation".into());
 			let messages = t.iter().filter(|e| e.role != Role::Tool).count();
 			Some(PastChat { file, title, saved_ms, messages })
 		})
@@ -882,17 +964,44 @@ fn short(s: &str, n: usize) -> String {
 pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg"];
 const MAX_IMAGES_PER_MESSAGE: usize = 8;
 
-/// Spreadsheets the chat accepts; the AI reads them with its spreadsheet tool.
+/// Spreadsheets (the file picker's filter, and their chip icon).
 pub const SHEET_EXTS: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods", "csv", "tsv"];
 
 pub fn is_sheet_file(path: &std::path::Path) -> bool {
 	path.extension().and_then(|e| e.to_str()).is_some_and(|e| SHEET_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
-const FILE_NOTE: (&str, &str) = ("Attached file: ", " (use read_spreadsheet)");
+/// PDFs and documents (the file picker's filter).
+pub const DOC_EXTS: &[&str] = &["pdf", "doc", "docx", "txt", "rtf", "odt", "pages", "html", "htm", "json", "xml", "md"];
+/// Every picture type the file picker offers (only [`IMAGE_EXTS`] are also
+/// shown to the model as images; the rest go by path).
+pub const PICTURE_EXTS: &[&str] = &["png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "tif", "tiff", "bmp"];
+
+/// The icon for an attached file's chip.
+pub fn file_icon(path: &std::path::Path) -> &'static str {
+	let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+	let is = |exts: &[&str]| exts.iter().any(|x| x.eq_ignore_ascii_case(ext));
+	if is(SHEET_EXTS) {
+		i::FILE_SPREADSHEET
+	} else if is(PICTURE_EXTS) {
+		i::IMAGE
+	} else if is(DOC_EXTS) {
+		i::FILE_TEXT
+	} else {
+		i::FILE
+	}
+}
+
+/// The line naming an attached file for the AI: prefix, path, suffix.
+const FILE_NOTE: (&str, &str) = ("Attached file: ", " (read it with read_file)");
+/// The suffix chats saved before the AI had `read_file` used.
+const OLD_FILE_NOTE_SUFFIX: &str = " (use read_spreadsheet)";
+
+/// Lines the app adds for the AI only: sent, but not shown in the user's bubble.
+const HIDDEN_LINES: &[&str] = &[crate::pricebook_view::IMPORT_INSTRUCTION];
 
 /// The message as sent: `text`, then one line per attached file.
-fn with_file_notes(text: &str, files: &[PathBuf]) -> String {
+pub fn with_file_notes(text: &str, files: &[PathBuf]) -> String {
 	let mut out = text.to_string();
 	for (k, f) in files.iter().enumerate() {
 		out.push_str(if k == 0 { "\n\n" } else { "\n" });
@@ -902,17 +1011,20 @@ fn with_file_notes(text: &str, files: &[PathBuf]) -> String {
 }
 
 /// The reverse, for showing a sent message: the text without the file
-/// lines, and the files' paths.
-fn split_file_notes(text: &str) -> (String, Vec<PathBuf>) {
+/// lines (and other lines meant only for the AI), and the files' paths.
+pub fn split_file_notes(text: &str) -> (String, Vec<PathBuf>) {
 	let mut files = Vec::new();
 	let mut kept = Vec::new();
+	let mut hidden = false;
 	for line in text.lines() {
-		match line.strip_prefix(FILE_NOTE.0).and_then(|r| r.strip_suffix(FILE_NOTE.1)) {
+		let path = line.strip_prefix(FILE_NOTE.0).and_then(|r| r.strip_suffix(FILE_NOTE.1).or_else(|| r.strip_suffix(OLD_FILE_NOTE_SUFFIX)));
+		match path {
 			Some(path) => files.push(PathBuf::from(path)),
+			None if HIDDEN_LINES.contains(&line) => hidden = true,
 			None => kept.push(line),
 		}
 	}
-	if files.is_empty() {
+	if files.is_empty() && !hidden {
 		return (text.to_string(), files);
 	}
 	(kept.join("\n").trim_end().to_string(), files)
@@ -958,16 +1070,18 @@ mod tests {
 		assert!(is_sheet_file(Path::new("/a/Prices.XLSX")) && is_sheet_file(Path::new("b.csv")) && !is_sheet_file(Path::new("c.pdf")));
 		assert_eq!(with_file_notes("hi", &[]), "hi");
 		let files = [PathBuf::from("/x/prices.xlsx"), PathBuf::from("/x/more.csv")];
-		assert_eq!(with_file_notes("Import these", &files), "Import these\n\nAttached file: /x/prices.xlsx (use read_spreadsheet)\nAttached file: /x/more.csv (use read_spreadsheet)");
+		assert_eq!(
+			with_file_notes("Import these", &files),
+			"Import these\n\nAttached file: /x/prices.xlsx (read it with read_file)\nAttached file: /x/more.csv (read it with read_file)"
+		);
 		assert_eq!(split_file_notes(&with_file_notes("Import these", &files)), ("Import these".to_string(), files.to_vec()));
 		assert_eq!(split_file_notes("plain\ntext"), ("plain\ntext".to_string(), vec![]));
-		let mut panel_files = Vec::new();
-		for f in [PathBuf::from("/x/prices.xlsx"), PathBuf::from("/x/photo.png"), PathBuf::from("/x/prices.xlsx")] {
-			if is_sheet_file(&f) && !panel_files.contains(&f) {
-				panel_files.push(f);
-			}
-		}
-		assert_eq!(panel_files.len(), 1);
+		// Chats saved before any file type could be attached still show chips.
+		assert_eq!(split_file_notes("Import\n\nAttached file: /x/old.xlsx (use read_spreadsheet)"), ("Import".to_string(), vec![PathBuf::from("/x/old.xlsx")]));
+		assert_eq!(file_icon(Path::new("a.XLSX")), i::FILE_SPREADSHEET);
+		assert_eq!(file_icon(Path::new("quote.pdf")), i::FILE_TEXT);
+		assert_eq!(file_icon(Path::new("photo.heic")), i::IMAGE);
+		assert_eq!(file_icon(Path::new("thing.bin")), i::FILE);
 	}
 
 	/// A long user message must wrap inside the panel, and must not shift the

@@ -116,7 +116,7 @@ reads positions off a numbered **view** (`v3`) and the tools convert them.
 | `switch_drawing` | Move its tools to another open drawing (tab) |
 | `add_overlay` / `update_overlays` | Lay an SVG, image or HTML page over part of the sheet, semi-transparent |
 | `bash` | Run a command in the workspace folder (bash; PowerShell on Windows) |
-| `read_spreadsheet` | Read an Excel, ODS or CSV file: sheet names, size and rows with row numbers |
+| `read_file` | Read a price list or quote of any common type: spreadsheet rows, PDF text laid out in columns, Word/ODT paragraphs and tables, plain text, or a picture/scanned page as an image (`read_spreadsheet` still works as the old name) |
 | `import_prices` | Add unit prices to the price book (up to 500 rows a call) |
 | `find_prices` | Search the price book |
 | `apply_prices` | Price takeoff items from the price book (unit must fit the item); `sync` refreshes linked items |
@@ -146,10 +146,27 @@ made from image or HTML files point at the file in the workspace, so keep it the
 
 ### Importing pricing
 
-Ask the AI to "import the prices in ~/Downloads/unit-prices.xlsx" (Excel .xlsx/.xls/.xlsm/.xlsb,
-OpenDocument .ods, or .csv/.tsv; a relative path is in the workspace folder). It reads the sheet,
-works out which columns are code, description, unit, material, labor and total, and imports the
-rows into your **price book**. There is one price book for the whole app, saved as
+Drop a price list or supplier quote on the Price Book window, or ask the AI to "import the prices
+in ~/Downloads/unit-prices.xlsx" (a relative path is in the workspace folder). It reads the file,
+works out which rows are priced items and which columns hold code, description, unit, material,
+labor, total, supplier and trade, and imports them into your **price book**. It reads:
+
+| File | How |
+|------|-----|
+| Excel .xlsx/.xlsm/.xlsb/.xls, OpenDocument .ods, .csv/.tsv | Rows with row numbers and column letters, every sheet |
+| PDF price lists and quotes | Each page's text, laid out with its table columns lined up. A page with no text layer (a scan) is shown to the AI as a picture |
+| Word .docx, OpenDocument .odt | Paragraphs, and tables one row per line |
+| .txt, .md, .json, .xml, .html and other text files | The text, in pages |
+| Pictures: .png, .jpg, .webp, .gif, .bmp, .tiff (.heic on macOS) | Shown to the AI as a picture, to read a photographed price list |
+
+Pictures and scanned pages need a model that can see images; with a text-only model the AI
+says it can't read them. Other file types, such as
+.doc, .dwg or .zip, are refused with this list. Prices come in per one unit: a price per 100 LF
+is divided, and lump sums, allowances and rows with no unit are left out and listed rather than
+guessed. When it is done it tells you how many entries were added, updated and skipped, and asks
+whether to price the open drawing's takeoff.
+
+There is one price book for the whole app, saved as
 `pricebook.json` in the app's settings folder (`~/Library/Application Support/Takeoff Desk/` on
 macOS). Re-importing updates entries with the same code (or, without codes, the same description
 and unit), so a new price list replaces the old prices.

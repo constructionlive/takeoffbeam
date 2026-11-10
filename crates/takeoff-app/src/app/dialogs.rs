@@ -304,6 +304,7 @@ impl TakeoffApp {
 							("⌘C ⌘V ⌘D", "Copy, paste, duplicate"),
 							("⌘F", "Search text"),
 							("⌘J", "Ask the AI"),
+							("⇧⌘B", "Price book"),
 							("⌘G", "Page / Graph view"),
 							("⌥← / ⌥→", "Back / forward along the map"),
 							("PgUp / PgDn", "Previous / next page"),

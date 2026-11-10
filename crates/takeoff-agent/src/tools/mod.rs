@@ -5,6 +5,7 @@
 //! that takes page fractions, and only to say where to look.
 
 mod defs;
+mod files;
 mod items;
 pub mod map;
 mod pages;
@@ -447,7 +448,8 @@ fn dispatch(ctx: &mut ToolCtx, name: &str, args: Value) -> Result<ToolOutput, St
 		"bash" => workspace::bash(ctx, parse(name, args)?),
 		"add_overlay" => workspace::add_overlay(ctx, parse(name, args)?),
 		"update_overlays" => workspace::update_overlays(ctx, parse(name, args)?),
-		"read_spreadsheet" => pricing::read_spreadsheet(ctx, parse(name, args)?),
+		// read_spreadsheet: the v0.0.17 name, still answered.
+		"read_file" | "read_spreadsheet" => files::read_file(ctx, parse(name, args)?),
 		"import_prices" => pricing::import_prices(ctx, parse(name, args)?),
 		"find_prices" => pricing::find_prices(ctx, parse(name, args)?),
 		"apply_prices" => pricing::apply_prices(ctx, parse(name, args)?),

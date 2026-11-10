@@ -1,7 +1,8 @@
 //! Pricing: read a spreadsheet the estimator has (Excel, ODS, CSV), import its
 //! unit prices into the app-wide price book, search it, and price takeoff
-//! items from it. The model maps the columns itself (`read_spreadsheet` shows
-//! it the raw rows); the tools only parse, store and link.
+//! items from it. The model maps the columns itself (`read_file` shows it the
+//! raw rows; other file types are in `files.rs`); the tools only parse, store
+//! and link.
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +18,7 @@ use crate::AgentEvent;
 /// Rows `import_prices` takes per call; the model batches above this.
 pub const MAX_IMPORT_ROWS: usize = 500;
 const MAX_SHOW_ROWS: usize = 200;
-const DEFAULT_SHOW_ROWS: usize = 100;
+pub(crate) const DEFAULT_SHOW_ROWS: usize = 100;
 const MAX_CELL_CHARS: usize = 60;
 const MAX_TABLE_CHARS: usize = 40_000;
 
@@ -35,9 +36,9 @@ fn load(path: &Path) -> Result<PriceBook, String> {
 	pricebook::load(path).map_err(|e| format!("could not read the price book {}: {e}", path.display()))
 }
 
-/// A spreadsheet path the model gave: `~/…` is the home folder, relative ones
-/// are in the workspace.
-fn resolve(workspace: Option<&Path>, p: &str) -> Result<PathBuf, String> {
+/// A file path the model gave: `~/…` is the home folder, relative ones are
+/// in the workspace.
+pub(crate) fn resolve(workspace: Option<&Path>, p: &str) -> Result<PathBuf, String> {
 	let p = p.trim();
 	let path = match p.strip_prefix("~/") {
 		Some(rest) => dirs::home_dir().ok_or("no home folder")?.join(rest),
@@ -54,20 +55,7 @@ fn resolve(workspace: Option<&Path>, p: &str) -> Result<PathBuf, String> {
 	Ok(path)
 }
 
-// ── read_spreadsheet ───────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-pub struct ReadSpreadsheetArgs {
-	pub path: String,
-	pub sheet: Option<String>,
-	pub offset: Option<usize>,
-	pub limit: Option<usize>,
-}
-
-pub fn read_spreadsheet(ctx: &mut ToolCtx, a: ReadSpreadsheetArgs) -> Result<ToolOutput, String> {
-	let path = resolve(ctx.workspace.as_deref(), &a.path)?;
-	read_table(&path, a.sheet.as_deref(), a.offset.unwrap_or(0), a.limit.unwrap_or(DEFAULT_SHOW_ROWS)).map(ToolOutput::text)
-}
+// ── Spreadsheets (read_file) ───────────────────────────────────────────────
 
 /// One sheet's cells as text, row by row (trailing blanks dropped).
 struct Grid {
@@ -442,7 +430,7 @@ fn num(v: f64) -> String {
 pub(crate) fn find_in(path: &Path, query: &str, limit: usize) -> Result<String, String> {
 	let book = load(path)?;
 	if book.entries.is_empty() {
-		return Ok("The price book is empty. Import prices from a spreadsheet first (read_spreadsheet, then import_prices).".into());
+		return Ok("The price book is empty. Import prices from a price list first (read_file, then import_prices).".into());
 	}
 	let hits = book.find(query);
 	if hits.is_empty() {
