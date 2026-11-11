@@ -119,7 +119,8 @@ enum Cmd {
 		#[arg(long)]
 		dry_run: bool,
 	},
-		/// Export the takeoff: flattened PDF, markups CSV, quantity summary CSV, Excel workbook.
+		/// Export the takeoff: flattened PDF, markups CSV, quantity summary (CSV, or Excel when the path ends in .xlsx), Excel workbook.
+		/// The summary and workbook carry the estimate (markups to sell price) when one is set.
 	Export {
 		pdf: PathBuf,
 		#[arg(long)]
@@ -219,8 +220,15 @@ fn run(cli: Cli) -> Result<(), String> {
 				println!("takeoff: empty");
 			} else {
 				println!("takeoff:");
-				for l in lines {
-					println!("  {:<28} {:>14}  ({} items{})", l.name, l.total_text, l.items, l.warning.map(|w| format!(", {w}")).unwrap_or_default());
+				for l in &lines {
+					let waste = l.waste_pct.map(|w| format!(", +{w}% waste → order {:.2} {}", l.order_qty, l.unit)).unwrap_or_default();
+					let cost = l.cost.map(|c| format!(", cost {c:.2}")).unwrap_or_default();
+					let warning = l.warning.as_ref().map(|w| format!(", {w}")).unwrap_or_default();
+					println!("  {:<28} {:>14}  ({} items{waste}{cost}{warning})", l.name, l.total_text, l.items);
+				}
+				if !doc.data.estimate.is_zero() {
+					let t = takeoff_core::list::estimate_lines(&lines, &doc.data.estimate);
+					print!("{}", takeoff_agent::tools::estimate_text(&t, &doc.data.estimate));
 				}
 			}
 		}
@@ -361,7 +369,13 @@ fn run(cli: Cli) -> Result<(), String> {
 				println!("{}", o.display());
 			}
 			if let Some(o) = summary {
-				std::fs::write(&o, takeoff_core::list::summary_csv(&takeoff_core::list::summary(&doc))).map_err(|e| e.to_string())?;
+				let lines = takeoff_core::list::summary(&doc);
+				let est = &doc.data.estimate;
+				if o.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")) {
+					std::fs::write(&o, takeoff_core::list::summary_xlsx_with(&lines, est)?).map_err(|e| e.to_string())?;
+				} else {
+					std::fs::write(&o, takeoff_core::list::summary_csv_with(&lines, est)).map_err(|e| e.to_string())?;
+				}
 				println!("{}", o.display());
 			}
 			if let Some(o) = xlsx {

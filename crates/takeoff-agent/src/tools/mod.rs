@@ -5,6 +5,7 @@
 //! that takes page fractions, and only to say where to look.
 
 mod defs;
+mod estimate;
 mod files;
 mod items;
 pub mod map;
@@ -29,6 +30,7 @@ use takeoff_pdf::{Drawing, FracRect};
 use crate::{AgentEvent, ProviderConfig};
 
 pub use defs::{definitions, openai_tools, SHELL_TOOLS};
+pub use estimate::estimate_text;
 
 pub struct ToolDef {
 	pub name: String,
@@ -433,6 +435,7 @@ fn dispatch(ctx: &mut ToolCtx, name: &str, args: Value) -> Result<ToolOutput, St
 		"create_category" => items::create_category(ctx, parse(name, args)?),
 		"update_category" => items::update_category(ctx, parse(name, args)?),
 		"summary" => items::summary(ctx, parse(name, args)?),
+		"set_estimate" => estimate::set_estimate(ctx, parse(name, args)?),
 		"add_annotation" => items::add_annotation(ctx, parse(name, args)?),
 		"set_scale" => scale::set_scale(ctx, parse(name, args)?),
 		"set_scale_preset" => scale::set_scale_preset(ctx, parse(name, args)?),
@@ -472,5 +475,7 @@ mod filler_tests {
 		// Real values stay.
 		let a = drop_filler(json!({"zoom_view": "v3", "zoom_box": [0, 0, 120, 80], "categories": ["Doors"], "ids": []}));
 		assert_eq!(a, json!({"zoom_view": "v3", "zoom_box": [0, 0, 120, 80], "categories": ["Doors"], "ids": []}));
+		// A null waste is a blank too (waste_pct: 0 is what clears it).
+		assert_eq!(drop_filler(json!({"category": "c1", "waste_pct": null, "name": null})), json!({"category": "c1"}));
 	}
 }

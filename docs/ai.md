@@ -102,8 +102,9 @@ reads positions off a numbered **view** (`v3`) and the tools convert them.
 | `read_items` / `find_items_at` | List items (with the space each is in, or only one space's); find which item is at a spot in a view |
 | `add_marks` / `add_measurements` | Count marks; lengths, areas, angles (optionally snapped to lines). `path: follow` runs a length along the drawing's own line between the points (curves, dashes, crossings); `path: smooth` curves through them |
 | `update_items` / `delete_items` | Edit or remove items |
-| `create_category` / `update_category` | Takeoff items |
-| `summary` | Counts and totals per item, per space and per page |
+| `create_category` / `update_category` | Takeoff items; `waste_pct` sets an item's waste allowance in percent (order qty = qty × (1 + waste); 0 clears it) |
+| `summary` | Counts and totals per item, per space and per page, with waste, order qty and cost, and the estimate when markups are set |
+| `set_estimate` | Set the estimate's markups in percent: `contingency_pct`, `overhead_pct`, `profit_pct`, `tax_pct` (only the ones given change). Returns subtotal → each markup → sell price, markup and margin |
 | `add_annotation` | Clouds, callouts, text, arrows… |
 | `set_scale` / `set_scale_preset` / `check_scale` / `calibrate` | Scale from a dimension, a printed scale, or automatically; measure-back check |
 | `detect` | Tiled symbol sweep, optionally against a legend crop |
@@ -120,6 +121,19 @@ reads positions off a numbered **view** (`v3`) and the tools convert them.
 | `import_prices` | Add unit prices to the price book (up to 500 rows a call) |
 | `find_prices` | Search the price book |
 | `apply_prices` | Price takeoff items from the price book (unit must fit the item); `sync` refreshes linked items |
+
+### Estimate
+
+From cost to bid. Ask the AI to "add 10% waste to the drywall" and it sets that item's waste: the
+summary then shows the order quantity (quantity × 1.10) and costs the item on it. It sets waste only
+when you ask; a "typical" figure it suggests is a rule of thumb for you to confirm.
+
+"Contingency 5%, overhead 10%, profit 10%, tax 8%" sets the markups (`set_estimate`). They compound
+in this order on the cost subtotal: contingency, then overhead on subtotal + contingency, then
+profit on all of that, then tax on the pre-tax total. On a 100,000 subtotal that gives a sell price
+of 137,214, a markup of 27.05% on cost and a margin of 21.29% of the pre-tax price. Markup is not
+margin: for a 20% margin, the markup is 25% (m / (1 − m)). The summary export (CSV and Excel) ends
+with the same estimate rows.
 
 ### Several drawings at once
 

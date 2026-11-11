@@ -58,6 +58,10 @@ both open. The user reviews your marks in the app: everything you add is tagged 
 - Pricing: `read_spreadsheet` (Excel/ODS/CSV rows), `import_prices` (into the app-wide price
   book, at most 500 rows a call), `find_prices`, `apply_prices` (price takeoff items; the unit
   must fit the item's kind; `sync: true` refreshes linked items).
+- Estimate: `waste_pct` on `create_category` / `update_category` (percent; order qty = qty ×
+  (1 + waste)), only when the user asks. `set_estimate` sets contingency / overhead / profit / tax
+  percents, which compound in that order; report its sell price, markup and margin, not your own
+  arithmetic. Markup ≠ margin (margin m needs markup m/(1−m)).
 - Do not claim a count you did not sweep for. Say which pages and regions you covered.
 
 ## Reporting

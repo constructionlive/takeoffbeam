@@ -122,6 +122,9 @@ pub struct ProjectLine {
 	pub per_doc: Vec<Option<SummaryLine>>,
 	pub items: usize,
 	pub total: f64,
+	/// Sum of the documents' order quantities (each with its own waste %).
+	pub order_qty: f64,
+	/// Sum of the documents' costs (waste included).
 	pub cost: Option<f64>,
 	pub warning: Option<String>,
 }
@@ -134,7 +137,7 @@ pub fn project_summary(docs: &[&Document]) -> Vec<ProjectLine> {
 			let unit_key = crate::geometry::unit_key(&l.unit);
 			let at = out.iter().position(|p| p.name == l.name && p.kind == l.kind && (p.unit.is_empty() || l.unit.is_empty() || crate::geometry::unit_key(&p.unit) == unit_key));
 			let i = at.unwrap_or_else(|| {
-				out.push(ProjectLine { name: l.name.clone(), color: l.color.clone(), kind: l.kind, unit: String::new(), per_doc: vec![None; docs.len()], items: 0, total: 0.0, cost: None, warning: None });
+				out.push(ProjectLine { name: l.name.clone(), color: l.color.clone(), kind: l.kind, unit: String::new(), per_doc: vec![None; docs.len()], items: 0, total: 0.0, order_qty: 0.0, cost: None, warning: None });
 				out.len() - 1
 			});
 			let p = &mut out[i];
@@ -143,6 +146,7 @@ pub fn project_summary(docs: &[&Document]) -> Vec<ProjectLine> {
 			}
 			p.items += l.items;
 			p.total += l.total;
+			p.order_qty += l.order_qty;
 			if let Some(c) = l.cost {
 				*p.cost.get_or_insert(0.0) += c;
 			}
@@ -155,17 +159,18 @@ pub fn project_summary(docs: &[&Document]) -> Vec<ProjectLine> {
 	out
 }
 
-/// The project summary as CSV: one column per document, then the total.
+/// The project summary as CSV: one column per document, then the total and order quantity.
+/// No estimate rows: estimate settings are per drawing for now.
 pub fn project_csv(names: &[String], lines: &[ProjectLine]) -> String {
 	let cell = |s: &str| if s.contains([',', '"', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
 	let mut head = vec!["Item".to_string(), "Type".into(), "Unit".into()];
 	head.extend(names.iter().cloned());
-	head.extend(["Total".to_string(), "Count".into(), "Cost".into(), "Note".into()]);
+	head.extend(["Total".to_string(), "Order qty".into(), "Count".into(), "Cost".into(), "Note".into()]);
 	let mut out = head.iter().map(|s| cell(s)).collect::<Vec<_>>().join(",");
 	for l in lines {
 		let mut row = vec![l.name.clone(), format!("{:?}", l.kind), l.unit.clone()];
 		row.extend(l.per_doc.iter().map(|d| d.as_ref().map(|d| format!("{}", d.total)).unwrap_or_default()));
-		row.extend([format!("{}", l.total), l.items.to_string(), l.cost.map(|c| format!("{c:.2}")).unwrap_or_default(), l.warning.clone().unwrap_or_default()]);
+		row.extend([format!("{}", l.total), format!("{}", l.order_qty), l.items.to_string(), l.cost.map(|c| format!("{c:.2}")).unwrap_or_default(), l.warning.clone().unwrap_or_default()]);
 		out.push('\n');
 		out.push_str(&row.iter().map(|s| cell(s)).collect::<Vec<_>>().join(","));
 	}
@@ -222,6 +227,7 @@ mod tests {
 		let diffuser = lines.iter().find(|l| l.name == "Diffuser").unwrap();
 		assert!(diffuser.per_doc[0].is_none() && diffuser.total == 1.0);
 		let csv = project_csv(&["Arch".into(), "MEP".into()], &lines);
-		assert!(csv.starts_with("Item,Type,Unit,Arch,MEP,Total"), "{csv}");
+		assert!(csv.starts_with("Item,Type,Unit,Arch,MEP,Total,Order qty,Count,Cost,Note"), "{csv}");
+		assert_eq!(door.order_qty, 4.0, "no waste: order qty = total");
 	}
 }

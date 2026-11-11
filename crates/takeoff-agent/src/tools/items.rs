@@ -723,6 +723,8 @@ pub struct CreateCategoryArgs {
 	/// Where the reference symbol is drawn (usually the legend), read off a view.
 	pub legend_view: Option<String>,
 	pub legend_box: Option<Value>,
+	/// Waste allowance in percent (10 = 10%): order qty = qty × (1 + waste).
+	pub waste_pct: Option<f64>,
 }
 
 fn parse_kind(k: Option<&str>) -> Result<CategoryKind, String> {
@@ -736,6 +738,7 @@ fn parse_kind(k: Option<&str>) -> Result<CategoryKind, String> {
 
 pub fn create_category(ctx: &mut ToolCtx, a: CreateCategoryArgs) -> Result<ToolOutput, String> {
 	let kind = parse_kind(a.kind.as_deref())?;
+	let (waste, waste_note) = super::estimate::check_waste(a.waste_pct)?;
 	if ctx.doc.lock().data.categories.iter().any(|c| c.name.eq_ignore_ascii_case(a.name.trim())) {
 		return Err(format!("a category named '{}' already exists — use update_category", a.name));
 	}
@@ -753,10 +756,13 @@ pub fn create_category(ctx: &mut ToolCtx, a: CreateCategoryArgs) -> Result<ToolO
 	c.icon = a.icon;
 	c.description = a.description;
 	c.legend_region = legend;
+	c.waste_pct = waste;
 	doc.edit(&format!("AI: new item {}", a.name.trim()), |d| d.categories.push(c));
 	drop(doc);
 	changed(ctx);
-	Ok(ToolOutput::text(format!("Created {kind:?} item '{}' (id {id}).", a.name.trim())))
+	let waste = waste.map(|w| format!(" with {}% waste", super::estimate::pct(w))).unwrap_or_default();
+	let note = waste_note.map(|n| format!("\n{n}")).unwrap_or_default();
+	Ok(ToolOutput::text(format!("Created {kind:?} item '{}' (id {id}){waste}.{note}", a.name.trim())))
 }
 
 #[derive(Deserialize)]
@@ -769,6 +775,8 @@ pub struct UpdateCategoryArgs {
 	pub description: Option<String>,
 	pub legend_view: Option<String>,
 	pub legend_box: Option<Value>,
+	/// Absent (or null): leave it; 0: clear it; a number: waste in percent.
+	pub waste_pct: Option<f64>,
 }
 
 pub fn update_category(ctx: &mut ToolCtx, a: UpdateCategoryArgs) -> Result<ToolOutput, String> {
@@ -781,7 +789,15 @@ pub fn update_category(ctx: &mut ToolCtx, a: UpdateCategoryArgs) -> Result<ToolO
 		}
 		_ => None,
 	};
-	ctx.doc.lock().edit("AI: update item", |d| {
+	let t = update_category_in(&ctx.doc, &id, &a, legend)?;
+	changed(ctx);
+	Ok(ToolOutput::text(t))
+}
+
+/// The edit half of `update_category` (one undo step), on a resolved item id.
+pub(crate) fn update_category_in(doc: &parking_lot::Mutex<Document>, id: &str, a: &UpdateCategoryArgs, legend: Option<Region>) -> Result<String, String> {
+	let waste = a.waste_pct.map(|w| super::estimate::check_waste(Some(w))).transpose()?;
+	doc.lock().edit("AI: update item", |d| {
 		if let Some(c) = d.categories.iter_mut().find(|c| c.id == id) {
 			if let Some(n) = &a.name {
 				c.name = n.trim().to_string();
@@ -798,10 +814,23 @@ pub fn update_category(ctx: &mut ToolCtx, a: UpdateCategoryArgs) -> Result<ToolO
 			if legend.is_some() {
 				c.legend_region = legend;
 			}
+			if let Some((w, _)) = &waste {
+				c.waste_pct = *w;
+			}
 		}
 	});
-	changed(ctx);
-	Ok(ToolOutput::text(format!("Updated item {id}.")))
+	let mut t = format!("Updated item {id}.");
+	match waste {
+		Some((Some(w), note)) => {
+			t.push_str(&format!(" Waste {}%: order qty = qty × {}.", super::estimate::pct(w), 1.0 + w / 100.0));
+			if let Some(n) = note {
+				t.push_str(&format!("\n{n}"));
+			}
+		}
+		Some((None, _)) => t.push_str(" Waste cleared."),
+		None => {}
+	}
+	Ok(t)
 }
 
 // ── summary ────────────────────────────────────────────────────────────────
@@ -814,7 +843,10 @@ pub struct SummaryArgs {
 }
 
 pub fn summary(ctx: &mut ToolCtx, a: SummaryArgs) -> Result<ToolOutput, String> {
-	let doc = ctx.doc.lock();
+	summary_text(&ctx.doc.lock(), &a).map(ToolOutput::text)
+}
+
+pub(crate) fn summary_text(doc: &Document, a: &SummaryArgs) -> Result<String, String> {
 	let d = &doc.data;
 	let mut out = String::new();
 	let spaces = takeoff_core::spaces::Spaces::new(d);
@@ -822,8 +854,8 @@ pub fn summary(ctx: &mut ToolCtx, a: SummaryArgs) -> Result<ToolOutput, String> 
 	let within = a.space.as_deref().map(|k| resolve_space(d, k)).transpose()?;
 	let keep = |id: &str| within.as_deref().is_none_or(|w| spaces.is_within(of.get(id).map(String::as_str), w));
 	let lines: Vec<takeoff_core::list::SummaryLine> = match &within {
-		Some(_) => takeoff_core::list::summary_where(&doc, |id, _| keep(id)).into_iter().filter(|l| l.items > 0).collect(),
-		None => takeoff_core::list::summary(&doc),
+		Some(_) => takeoff_core::list::summary_where(doc, |id, _| keep(id)).into_iter().filter(|l| l.items > 0).collect(),
+		None => takeoff_core::list::summary(doc),
 	};
 	match &within {
 		Some(w) => out.push_str(&format!("Takeoff summary (in {}):\n", spaces.path_name(w))),
@@ -834,20 +866,26 @@ pub fn summary(ctx: &mut ToolCtx, a: SummaryArgs) -> Result<ToolOutput, String> 
 	}
 	for l in &lines {
 		out.push_str(&format!(
-			"  {} [{}]: {} ({} item{}{}){}\n",
+			"  {} [{}]: {} ({} item{}{}){}{}\n",
 			l.name,
 			format!("{:?}", l.kind).to_lowercase(),
 			l.total_text,
 			l.items,
 			if l.items == 1 { "" } else { "s" },
 			if l.pending > 0 { format!(", {} pending review", l.pending) } else { String::new() },
+			line_cost_text(l),
 			l.warning.as_ref().map(|w| format!(" — {w}")).unwrap_or_default()
 		));
+	}
+	// The estimate, when there are markups (whole drawing or the space asked for).
+	if !d.estimate.is_zero() && !lines.is_empty() {
+		let t = takeoff_core::list::estimate_lines(&lines, &d.estimate);
+		out.push_str(&super::estimate::estimate_text(&t, &d.estimate));
 	}
 	// Per space, when there are spaces and no space was asked for.
 	if within.is_none() && !spaces.is_empty() {
 		out.push_str("By space (each quantity once, in the deepest space it is in):\n");
-		for g in takeoff_core::list::summary_by_space(&doc) {
+		for g in takeoff_core::list::summary_by_space(doc) {
 			let items: Vec<String> = g.lines.iter().map(|l| format!("{} {}", l.name, l.total_text)).collect();
 			out.push_str(&format!("  {}{}: {}\n", g.name, g.page.map(|p| format!(" (p{p})")).unwrap_or_default(), items.join(", ")));
 		}
@@ -891,7 +929,20 @@ pub fn summary(ctx: &mut ToolCtx, a: SummaryArgs) -> Result<ToolOutput, String> 
 	} else if !unscaled.is_empty() {
 		out.push_str(&format!("{} pages have no scale\n", unscaled.len()));
 	}
-	Ok(ToolOutput::text(out))
+	Ok(out)
+}
+
+/// ", +10% waste → order 22 LF, 4.50/LF = $99.00" (the parts that are set).
+fn line_cost_text(l: &takeoff_core::list::SummaryLine) -> String {
+	let mut t = String::new();
+	if let Some(w) = l.waste_pct {
+		let order = takeoff_core::units::group_thousands(&format!("{:.2}", l.order_qty));
+		t.push_str(&format!(", +{}% waste → order {} {}", super::estimate::pct(w), order.trim_end_matches(".00"), l.unit));
+	}
+	if let (Some(u), Some(c)) = (l.unit_cost, l.cost) {
+		t.push_str(&format!(", {u:.2}/{} = {}", if l.unit.is_empty() { "unit" } else { &l.unit }, super::estimate::money(c)));
+	}
+	t
 }
 
 // ── annotations ────────────────────────────────────────────────────────────

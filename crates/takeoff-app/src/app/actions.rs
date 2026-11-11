@@ -173,8 +173,8 @@ impl TakeoffApp {
 		let doc = d.doc.lock();
 		// With spaces, the summary is per space (a Space column first).
 		let csv = match summary {
-			true if !doc.data.spaces.is_empty() => takeoff_core::list::space_summary_csv(&takeoff_core::list::summary_by_space(&doc)),
-			true => takeoff_core::list::summary_csv(&takeoff_core::list::summary(&doc)),
+			true if !doc.data.spaces.is_empty() => takeoff_core::list::space_summary_csv_with(&takeoff_core::list::summary_by_space(&doc), &doc.data.estimate),
+			true => takeoff_core::list::summary_csv_with(&takeoff_core::list::summary(&doc), &doc.data.estimate),
 			false => takeoff_core::list::rows_csv(&doc, &takeoff_core::list::rows(&doc)),
 		};
 		drop(doc);
@@ -191,7 +191,11 @@ impl TakeoffApp {
 		let name = if summary { format!("{stem} quantities.xlsx") } else { format!("{stem} markups.xlsx") };
 		let Some(dst) = rfd::FileDialog::new().set_file_name(name).add_filter("Excel workbook", &["xlsx"]).save_file() else { return };
 		let doc = d.doc.lock();
-		let xlsx = if summary { takeoff_core::list::summary_xlsx(&takeoff_core::list::summary(&doc)) } else { takeoff_core::list::rows_xlsx(&doc, &takeoff_core::list::rows(&doc)) };
+		let xlsx = if summary {
+			takeoff_core::list::summary_xlsx_with(&takeoff_core::list::summary(&doc), &doc.data.estimate)
+		} else {
+			takeoff_core::list::rows_xlsx(&doc, &takeoff_core::list::rows(&doc))
+		};
 		drop(doc);
 		match xlsx.and_then(|b| std::fs::write(&dst, b).map_err(|e| e.to_string())) {
 			Ok(()) => self.toast("Exported Excel workbook", false),

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::doc::Document;
 use crate::list::summary_where;
 use crate::model::*;
-use crate::units::group_thousands;
+use crate::units::{format_quantity, group_thousands};
 
 /// What a row's swatch looks like.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,9 +35,27 @@ pub struct LegendRow {
 	pub opacity: f64,
 	pub swatch: Swatch,
 	pub count: usize,
-	/// Total with units ("1,234.50 ft²"); empty for markups.
+	/// Total with units ("1,234.50 ft²"); empty for markups. With waste it is the order
+	/// quantity, which the cost is priced on: "1,358.00 ft² (+10% waste)".
 	pub quantity: String,
 	pub cost: Option<f64>,
+}
+
+/// The legend's quantity: the order quantity when the item has waste, so quantity ×
+/// unit price matches the cost column; the measured total otherwise.
+fn quantity_text(line: &crate::list::SummaryLine, disp: &DisplaySettings) -> String {
+	match line.waste_pct.filter(|w| *w > 0.0) {
+		Some(w) if !line.unit.is_empty() => {
+			let q = if line.unit == "ea" {
+				// Counts format without decimals; 3.3 ea mustn't read as 3.
+				format!("{} ea", (line.order_qty * 100.0).round() / 100.0)
+			} else {
+				format_quantity(line.order_qty, &line.unit, disp)
+			};
+			format!("{} (+{}% waste)", group_thousands(&q), crate::list::pct_label(w))
+		}
+		_ => line.total_text.clone(),
+	}
 }
 
 /// Which page a legend's scope keeps (None = every page).
@@ -68,7 +86,7 @@ pub fn rows(doc: &Document, l: &Legend) -> Vec<LegendRow> {
 			CategoryKind::Length => Swatch::Length(cat.and_then(|c| c.line_style)),
 			CategoryKind::Area => Swatch::Area(cat.and_then(|c| c.hatch)),
 		};
-		out.push(LegendRow { category_id: line.category_id.clone(), name: line.name.clone(), color: line.color.clone(), opacity: cat.and_then(|c| c.opacity).unwrap_or(1.0), swatch, count: line.items, quantity: line.total_text.clone(), cost: line.cost });
+		out.push(LegendRow { category_id: line.category_id.clone(), name: line.name.clone(), color: line.color.clone(), opacity: cat.and_then(|c| c.opacity).unwrap_or(1.0), swatch, count: line.items, quantity: quantity_text(&line, &d.display), cost: line.cost });
 	}
 	if l.markups {
 		let mut by_subject: BTreeMap<String, LegendRow> = BTreeMap::new();
@@ -287,6 +305,20 @@ mod tests {
 		assert_eq!(names, ["Duplex", "Wall", "RFI", "Text Box"]);
 		assert_eq!(r[2].swatch, Swatch::Markup(AnnotationKind::Cloud));
 		assert_eq!(r[2].quantity, "");
+	}
+
+	#[test]
+	fn rows_show_the_order_qty_with_waste() {
+		let mut doc = doc();
+		let l = Legend::new("lg", 1, 0.7, 0.7, 0.25, 0.2);
+		doc.data.categories[1].waste_pct = Some(10.0);
+		doc.data.categories[0].waste_pct = Some(10.0);
+		let r = rows(&doc, &l);
+		assert_eq!(r[1].quantity, "55.00 ft (+10% waste)");
+		assert!((r[1].cost.unwrap() - 110.0).abs() < 1e-9, "55 ft × $2");
+		assert_eq!(r[0].quantity, "2.2 ea (+10% waste)");
+		doc.data.categories[1].waste_pct = Some(0.0);
+		assert_eq!(rows(&doc, &l)[1].quantity, "50.00 ft", "0% shows the plain total");
 	}
 
 	#[test]

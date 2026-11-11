@@ -213,7 +213,12 @@ pub struct SummaryLine {
 	pub total_text: String,
 	/// Areas: summed volume when depths are set.
 	pub volume: Option<f64>,
+	/// The item's waste allowance in percent (10.0 = 10%), when set and valid.
+	pub waste_pct: Option<f64>,
+	/// What to order, in `unit`: `total × (1 + waste_pct/100)`; equals `total` without waste.
+	pub order_qty: f64,
 	pub unit_cost: Option<f64>,
+	/// `unit_cost × order_qty` (waste included).
 	pub cost: Option<f64>,
 	/// Mixed units or unscaled pages → the total is partial.
 	pub warning: Option<String>,
@@ -269,6 +274,8 @@ pub fn summary_where(doc: &Document, keep: impl Fn(&str, u32) -> bool) -> Vec<Su
 		}
 		let items = if kind == CategoryKind::Count { marks.len() } else { meas.len() };
 		let unit_cost = c.and_then(|c| c.unit_cost);
+		let waste_pct = c.and_then(Category::waste);
+		let order = order_qty(total, waste_pct);
 		out.push(SummaryLine {
 			category_id: cid,
 			name: c.map(|c| c.name.clone()).unwrap_or_else(|| "Ungrouped".into()),
@@ -280,12 +287,80 @@ pub fn summary_where(doc: &Document, keep: impl Fn(&str, u32) -> bool) -> Vec<Su
 			total_text: if unit.is_empty() { "—".into() } else { group_thousands(&format_quantity(total, &unit, disp)) },
 			unit,
 			volume,
+			waste_pct,
+			order_qty: order,
 			unit_cost,
-			cost: unit_cost.map(|u| u * total),
+			cost: unit_cost.map(|u| u * order),
 			warning,
 		});
 	}
 	out
+}
+
+/// The quantity to order: `total × (1 + waste_pct/100)`. Negative or
+/// non-finite waste counts as none, so this returns `total` then.
+pub fn order_qty(total: f64, waste_pct: Option<f64>) -> f64 {
+	match waste_pct.filter(|w| w.is_finite() && *w >= 0.0) {
+		Some(w) => total * (1.0 + w / 100.0),
+		None => total,
+	}
+}
+
+/// The estimate built on the summary's cost. Money in the drawing's currency;
+/// `markup_pct` and `margin_pct` in percent (27.05 = 27.05%).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EstimateTotals {
+	/// Sum of the line costs (unit cost × order qty, so waste included).
+	pub subtotal: f64,
+	pub contingency: f64,
+	pub overhead: f64,
+	pub profit: f64,
+	/// Subtotal + contingency + overhead + profit.
+	pub pre_tax: f64,
+	pub tax: f64,
+	/// Pre-tax + tax.
+	pub sell: f64,
+	/// (pre-tax − subtotal) / subtotal × 100; None when the subtotal is 0.
+	pub markup_pct: Option<f64>,
+	/// (pre-tax − subtotal) / pre-tax × 100; None when the pre-tax total is 0.
+	pub margin_pct: Option<f64>,
+}
+
+/// The drawing's estimate: its summary's costs with `data.estimate`'s markups.
+pub fn estimate(doc: &Document) -> EstimateTotals {
+	estimate_lines(&summary(doc), &doc.data.estimate)
+}
+
+/// The estimate from summary lines and settings. Markups compound, in this order:
+/// 1. subtotal = Σ line cost (waste included)
+/// 2. contingency = contingency% × subtotal
+/// 3. overhead = overhead% × (subtotal + contingency)
+/// 4. profit = profit% × (subtotal + contingency + overhead)
+/// 5. pre-tax = subtotal + contingency + overhead + profit
+/// 6. tax = tax% × pre-tax; sell = pre-tax + tax
+///
+/// Markup and margin are both measured on the pre-tax total (tax isn't income).
+/// Negative or non-finite percents count as 0.
+pub fn estimate_lines(lines: &[SummaryLine], settings: &EstimateSettings) -> EstimateTotals {
+	let e = settings.sanitized();
+	let subtotal: f64 = lines.iter().filter_map(|l| l.cost).sum();
+	let contingency = subtotal * e.contingency_pct / 100.0;
+	let overhead = (subtotal + contingency) * e.overhead_pct / 100.0;
+	let profit = (subtotal + contingency + overhead) * e.profit_pct / 100.0;
+	let pre_tax = subtotal + contingency + overhead + profit;
+	let tax = pre_tax * e.tax_pct / 100.0;
+	let added = pre_tax - subtotal;
+	EstimateTotals {
+		subtotal,
+		contingency,
+		overhead,
+		profit,
+		pre_tax,
+		tax,
+		sell: pre_tax + tax,
+		markup_pct: (subtotal != 0.0).then(|| added / subtotal * 100.0),
+		margin_pct: (pre_tax != 0.0).then(|| added / pre_tax * 100.0),
+	}
 }
 
 /// One exported cell: CSV writes it as text, Excel as a typed cell.
@@ -314,7 +389,9 @@ impl Cell {
 }
 
 const ROW_HEADER: [&str; 16] = ["Page", "Space", "Type", "Subject", "#", "Label", "Quantity", "Value", "Unit", "Extra", "Author", "Date", "Status", "Layer", "Source", "Note"];
-const SUMMARY_HEADER: [&str; 9] = ["Item", "Type", "Count", "Quantity", "Unit", "Volume", "Unit cost", "Cost", "Note"];
+const SUMMARY_HEADER: [&str; 11] = ["Item", "Type", "Count", "Quantity", "Unit", "Waste %", "Order qty", "Volume", "Unit cost", "Cost", "Note"];
+/// The Cost column in the summary table (the By space table has it one to the right).
+const SUMMARY_COST_COL: usize = 9;
 
 /// The Markups List as a header and cells, custom columns included: what both exports write.
 fn row_table(doc: &Document, rows: &[MarkupRow]) -> (Vec<String>, Vec<Vec<Cell>>) {
@@ -359,6 +436,8 @@ fn summary_table(lines: &[SummaryLine]) -> (Vec<String>, Vec<Vec<Cell>>) {
 				Cell::Num(l.items as f64),
 				Cell::Num(l.total),
 				Cell::text(l.unit.clone()),
+				l.waste_pct.map(|w| Cell::Num(round4(w))).unwrap_or(Cell::Empty),
+				Cell::Num(round4(l.order_qty)),
 				l.volume.map(Cell::Num).unwrap_or(Cell::Empty),
 				l.unit_cost.map(Cell::Money).unwrap_or(Cell::Empty),
 				l.cost.map(Cell::Money).unwrap_or(Cell::Empty),
@@ -367,6 +446,46 @@ fn summary_table(lines: &[SummaryLine]) -> (Vec<String>, Vec<Vec<Cell>>) {
 		})
 		.collect();
 	(SUMMARY_HEADER.iter().map(|s| s.to_string()).collect(), body)
+}
+
+/// Four decimals, so 3 × 1.1 exports as 3.3, not 3.3000000000000003.
+fn round4(v: f64) -> f64 {
+	(v * 10_000.0).round() / 10_000.0
+}
+
+/// A percent for a row label: "5", "7.5".
+pub(crate) fn pct_label(v: f64) -> String {
+	let r = (v * 100.0).round() / 100.0;
+	format!("{r}")
+}
+
+/// The estimate rows under the summary's total: label first, amount in the Cost
+/// column. None when every markup is 0, so plain exports stay as they were.
+fn estimate_footer(lines: &[SummaryLine], settings: &EstimateSettings) -> Vec<Vec<Cell>> {
+	if settings.is_zero() {
+		return vec![];
+	}
+	let e = settings.sanitized();
+	let t = estimate_lines(lines, settings);
+	let round2 = |v: f64| (v * 100.0).round() / 100.0;
+	let rows = [
+		("Subtotal".to_string(), Cell::Money(t.subtotal)),
+		(format!("Contingency {}%", pct_label(e.contingency_pct)), Cell::Money(t.contingency)),
+		(format!("Overhead {}%", pct_label(e.overhead_pct)), Cell::Money(t.overhead)),
+		(format!("Profit {}%", pct_label(e.profit_pct)), Cell::Money(t.profit)),
+		(format!("Tax {}%", pct_label(e.tax_pct)), Cell::Money(t.tax)),
+		("Sell price".to_string(), Cell::Money(t.sell)),
+		("Markup %".to_string(), t.markup_pct.map(|v| Cell::Num(round2(v))).unwrap_or(Cell::Empty)),
+		("Margin %".to_string(), t.margin_pct.map(|v| Cell::Num(round2(v))).unwrap_or(Cell::Empty)),
+	];
+	rows.into_iter()
+		.map(|(label, v)| {
+			let mut cells = vec![Cell::Empty; SUMMARY_HEADER.len()];
+			cells[0] = Cell::Text(label);
+			cells[SUMMARY_COST_COL] = v;
+			cells
+		})
+		.collect()
 }
 
 /// The summary for one space (or for what is in no space).
@@ -431,8 +550,17 @@ pub fn rows_csv(doc: &Document, rows: &[MarkupRow]) -> String {
 	table_csv(row_table(doc, rows))
 }
 
+/// The quantity summary as CSV (no estimate rows).
 pub fn summary_csv(lines: &[SummaryLine]) -> String {
-	table_csv(summary_table(lines))
+	summary_csv_with(lines, &EstimateSettings::default())
+}
+
+/// The quantity summary as CSV, with the estimate rows (Subtotal … Margin %) at the
+/// end when any of `estimate`'s percents is non-zero.
+pub fn summary_csv_with(lines: &[SummaryLine], estimate: &EstimateSettings) -> String {
+	let (header, mut body) = summary_table(lines);
+	body.extend(estimate_footer(lines, estimate));
+	table_csv((header, body))
 }
 
 fn xlsx_err(e: rust_xlsxwriter::XlsxError) -> String {
@@ -440,8 +568,15 @@ fn xlsx_err(e: rust_xlsxwriter::XlsxError) -> String {
 }
 
 /// One sheet: bold header row frozen at the top, then the cells, typed. `total` adds a bold
-/// last row with that label and the sum of the money in column `total.1`.
-fn xlsx_sheet(wb: &mut rust_xlsxwriter::Workbook, name: &str, (header, body): (Vec<String>, Vec<Vec<Cell>>), total: Option<(&str, u16)>) -> Result<(), String> {
+/// row with that label and the sum of the money in column `total.1`; `footer` rows follow
+/// it, labels bold.
+fn xlsx_sheet(
+	wb: &mut rust_xlsxwriter::Workbook,
+	name: &str,
+	(header, body): (Vec<String>, Vec<Vec<Cell>>),
+	total: Option<(&str, u16)>,
+	footer: &[Vec<Cell>],
+) -> Result<(), String> {
 	use rust_xlsxwriter::Format;
 	let bold = Format::new().set_bold();
 	let money = Format::new().set_num_format("#,##0.00");
@@ -468,10 +603,24 @@ fn xlsx_sheet(wb: &mut rust_xlsxwriter::Workbook, name: &str, (header, body): (V
 			.map_err(xlsx_err)?;
 		}
 	}
+	let mut r = body.len() as u32 + 1;
 	if let (Some((label, col)), Some(sum)) = (total, sum) {
-		let r = body.len() as u32 + 1;
 		ws.write_string_with_format(r, 0, label, &bold).map_err(xlsx_err)?;
-		ws.write_number_with_format(r, col, sum, &money.set_bold()).map_err(xlsx_err)?;
+		ws.write_number_with_format(r, col, sum, &money.clone().set_bold()).map_err(xlsx_err)?;
+		r += 1;
+	}
+	for cells in footer {
+		for (c, cell) in cells.iter().enumerate() {
+			let c = c as u16;
+			match cell {
+				Cell::Text(s) => ws.write_string_with_format(r, c, s, &bold).map(|_| ()),
+				Cell::Num(v) => ws.write_number(r, c, *v).map(|_| ()),
+				Cell::Money(v) => ws.write_number_with_format(r, c, *v, &money).map(|_| ()),
+				Cell::Empty => Ok(()),
+			}
+			.map_err(xlsx_err)?;
+		}
+		r += 1;
 	}
 	ws.set_freeze_panes(1, 0).map_err(xlsx_err)?;
 	ws.autofit();
@@ -483,18 +632,25 @@ fn xlsx_sheet(wb: &mut rust_xlsxwriter::Workbook, name: &str, (header, body): (V
 /// values, counts and costs are numbers.
 pub fn rows_xlsx(doc: &Document, rows: &[MarkupRow]) -> Result<Vec<u8>, String> {
 	let mut wb = rust_xlsxwriter::Workbook::new();
-	xlsx_sheet(&mut wb, "Markups", row_table(doc, rows), None)?;
-	xlsx_sheet(&mut wb, "Summary", summary_table(&summary(doc)), Some(("Total", 7)))?;
+	xlsx_sheet(&mut wb, "Markups", row_table(doc, rows), None, &[])?;
+	let lines = summary(doc);
+	xlsx_sheet(&mut wb, "Summary", summary_table(&lines), Some(("Total", SUMMARY_COST_COL as u16)), &estimate_footer(&lines, &doc.data.estimate))?;
 	if !doc.data.spaces.is_empty() {
-		xlsx_sheet(&mut wb, "By space", space_summary_table(&summary_by_space(doc)), Some(("Total", 8)))?;
+		xlsx_sheet(&mut wb, "By space", space_summary_table(&summary_by_space(doc)), Some(("Total", SUMMARY_COST_COL as u16 + 1)), &[])?;
 	}
 	wb.save_to_buffer().map_err(xlsx_err)
 }
 
 /// Quantity summary as an Excel workbook, one sheet, with a total cost row when items have costs.
 pub fn summary_xlsx(lines: &[SummaryLine]) -> Result<Vec<u8>, String> {
+	summary_xlsx_with(lines, &EstimateSettings::default())
+}
+
+/// `summary_xlsx` plus the estimate rows (Subtotal … Margin %) under the total when any
+/// of `estimate`'s percents is non-zero.
+pub fn summary_xlsx_with(lines: &[SummaryLine], estimate: &EstimateSettings) -> Result<Vec<u8>, String> {
 	let mut wb = rust_xlsxwriter::Workbook::new();
-	xlsx_sheet(&mut wb, "Summary", summary_table(lines), Some(("Total", 7)))?;
+	xlsx_sheet(&mut wb, "Summary", summary_table(lines), Some(("Total", SUMMARY_COST_COL as u16)), &estimate_footer(lines, estimate))?;
 	wb.save_to_buffer().map_err(xlsx_err)
 }
 
@@ -514,7 +670,20 @@ fn space_summary_table(groups: &[SpaceSummary]) -> (Vec<String>, Vec<Vec<Cell>>)
 
 /// The summary per space as CSV: a Space column, then the summary's columns.
 pub fn space_summary_csv(groups: &[SpaceSummary]) -> String {
-	table_csv(space_summary_table(groups))
+	space_summary_csv_with(groups, &EstimateSettings::default())
+}
+
+/// `space_summary_csv` plus the estimate rows (Subtotal … Margin %) at the end when any
+/// of `estimate`'s percents is non-zero: label in the first column, amount under Cost.
+/// The groups add up to the whole summary, so the estimate is that of every line.
+pub fn space_summary_csv_with(groups: &[SpaceSummary], estimate: &EstimateSettings) -> String {
+	let (header, mut body) = space_summary_table(groups);
+	let all: Vec<SummaryLine> = groups.iter().flat_map(|g| g.lines.iter().cloned()).collect();
+	body.extend(estimate_footer(&all, estimate).into_iter().map(|mut cells| {
+		cells.insert(1, Cell::Empty);
+		cells
+	}));
+	table_csv((header, body))
 }
 
 #[cfg(test)]
@@ -601,11 +770,16 @@ mod tests {
 		assert_eq!(m.get((1, 16)), Some(&Data::String("L1-3".into())));
 		let s = wb.worksheet_range("Summary").unwrap();
 		assert_eq!(s.get((1, 2)), Some(&Data::Float(2.0)));
-		assert_eq!(s.get((1, 6)), Some(&Data::Float(12.5)));
-		assert_eq!(s.get((1, 7)), Some(&Data::Float(25.0)));
-		// Total cost row.
+		assert_eq!(s.get((0, 5)), Some(&Data::String("Waste %".into())));
+		assert_eq!(s.get((0, 6)), Some(&Data::String("Order qty".into())));
+		assert_eq!(s.get((1, 5)), Some(&Data::Empty), "no waste set");
+		assert_eq!(s.get((1, 6)), Some(&Data::Float(2.0)));
+		assert_eq!(s.get((1, 8)), Some(&Data::Float(12.5)));
+		assert_eq!(s.get((1, 9)), Some(&Data::Float(25.0)));
+		// Total cost row, and no estimate rows without settings.
 		assert_eq!(s.get((2, 0)), Some(&Data::String("Total".into())));
-		assert_eq!(s.get((2, 7)), Some(&Data::Float(25.0)));
+		assert_eq!(s.get((2, 9)), Some(&Data::Float(25.0)));
+		assert_eq!(s.height(), 3);
 	}
 
 	#[test]
@@ -617,9 +791,159 @@ mod tests {
 		let mut wb: Xlsx<_> = Xlsx::new(std::io::Cursor::new(buf)).unwrap();
 		let s = wb.worksheet_range("Summary").unwrap();
 		assert_eq!(s.height(), 2);
-		assert_eq!(s.get((0, 7)), Some(&Data::String("Cost".into())));
+		assert_eq!(s.get((0, 9)), Some(&Data::String("Cost".into())));
 		assert_eq!(s.get((1, 3)), Some(&Data::Float(2.0)));
-		assert_eq!(s.get((1, 7)), Some(&Data::Empty));
+		assert_eq!(s.get((1, 9)), Some(&Data::Empty));
+	}
+
+	#[test]
+	fn waste_sets_order_qty_and_cost() {
+		assert_eq!(order_qty(20.0, None), 20.0);
+		assert_eq!(order_qty(20.0, Some(0.0)), 20.0);
+		assert!((order_qty(20.0, Some(10.0)) - 22.0).abs() < 1e-9);
+		assert_eq!(order_qty(20.0, Some(-5.0)), 20.0, "negative waste ignored");
+		assert_eq!(order_qty(20.0, Some(f64::NAN)), 20.0, "NaN waste ignored");
+		let mut doc = doc_with_costs();
+		let l = &summary(&doc)[0];
+		assert_eq!((l.waste_pct, l.order_qty, l.cost), (None, 2.0, Some(25.0)));
+		doc.data.categories[0].waste_pct = Some(10.0);
+		let l = &summary(&doc)[0];
+		assert_eq!(l.total, 2.0, "the measured total doesn't change");
+		assert_eq!(l.waste_pct, Some(10.0));
+		assert!((l.order_qty - 2.2).abs() < 1e-9);
+		assert!((l.cost.unwrap() - 27.5).abs() < 1e-9, "cost = unit cost × order qty");
+		doc.data.categories[0].waste_pct = Some(f64::INFINITY);
+		assert_eq!(summary(&doc)[0].waste_pct, None);
+		doc.data.categories[0].waste_pct = Some(150.0);
+		assert!((summary(&doc)[0].order_qty - 5.0).abs() < 1e-9, "over 100% allowed");
+	}
+
+	#[test]
+	fn order_qty_exports_without_float_noise() {
+		use calamine::{Data, Reader, Xlsx};
+		let mut doc = doc_with_costs();
+		doc.data.categories[0].unit_cost = Some(1.0);
+		doc.data.categories[0].waste_pct = Some(15.0);
+		let first = doc.data.marks[0].clone();
+		doc.data.marks.extend((2..7).map(|i| Mark { id: format!("m{i}"), ..first.clone() }));
+		let lines = summary(&doc);
+		assert_ne!(lines[0].order_qty, 8.05, "in memory: 7 × 1.15 has float noise");
+		let csv = summary_csv(&lines);
+		assert!(csv.lines().nth(1).unwrap().contains(",15,8.05,"), "{csv}");
+		let mut wb: Xlsx<_> = Xlsx::new(std::io::Cursor::new(summary_xlsx(&lines).unwrap())).unwrap();
+		let s = wb.worksheet_range("Summary").unwrap();
+		assert_eq!(s.get((1, 6)), Some(&Data::Float(8.05)));
+		doc.data.categories[0].waste_pct = Some(10.0);
+		doc.data.marks.truncate(3);
+		assert!(summary_csv(&summary(&doc)).contains(",10,3.3,"));
+	}
+
+	fn line_costing(cost: f64) -> SummaryLine {
+		SummaryLine {
+			category_id: None,
+			name: "All".into(),
+			color: UNGROUPED_COLOR.into(),
+			kind: CategoryKind::Count,
+			items: 1,
+			pending: 0,
+			total: 1.0,
+			unit: "ea".into(),
+			total_text: "1 ea".into(),
+			volume: None,
+			waste_pct: None,
+			order_qty: 1.0,
+			unit_cost: Some(cost),
+			cost: Some(cost),
+			warning: None,
+		}
+	}
+
+	#[test]
+	fn estimate_worked_example() {
+		let e = EstimateSettings { contingency_pct: 5.0, overhead_pct: 10.0, profit_pct: 10.0, tax_pct: 8.0 };
+		let t = estimate_lines(&[line_costing(60_000.0), line_costing(40_000.0)], &e);
+		let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} != {b}");
+		close(t.subtotal, 100_000.0);
+		close(t.contingency, 5_000.0);
+		close(t.overhead, 10_500.0);
+		close(t.profit, 11_550.0);
+		close(t.pre_tax, 127_050.0);
+		close(t.tax, 10_164.0);
+		close(t.sell, 137_214.0);
+		close((t.markup_pct.unwrap() * 100.0).round() / 100.0, 27.05);
+		close((t.margin_pct.unwrap() * 100.0).round() / 100.0, 21.29);
+		// Nothing to mark up.
+		let z = estimate_lines(&[], &e);
+		assert_eq!((z.sell, z.markup_pct, z.margin_pct), (0.0, None, None));
+		// Bad percents count as 0.
+		let bad = EstimateSettings { contingency_pct: -5.0, overhead_pct: f64::NAN, profit_pct: 0.0, tax_pct: f64::INFINITY };
+		assert!(bad.is_zero());
+		assert_eq!(estimate_lines(&[line_costing(100.0)], &bad).sell, 100.0);
+		// From the document's own settings.
+		let mut doc = doc_with_costs();
+		doc.data.estimate = EstimateSettings { profit_pct: 10.0, ..Default::default() };
+		close(estimate(&doc).sell, 27.5);
+	}
+
+	#[test]
+	fn old_json_without_waste_or_estimate_loads() {
+		let old = r##"{"version":1,"reviewType":"takeoff","categories":[{"id":"c1","name":"Door","color":"#fff","unitCost":5}],"marks":[]}"##;
+		let d: TakeoffData = serde_json::from_str(old).unwrap();
+		assert_eq!(d.categories[0].waste_pct, None);
+		assert_eq!(d.estimate, EstimateSettings::default());
+		let json = serde_json::to_string(&d).unwrap();
+		assert!(!json.contains("wastePct") && !json.contains("estimate"), "{json}");
+		let mut d2 = d.clone();
+		d2.categories[0].waste_pct = Some(10.0);
+		d2.estimate.tax_pct = 8.0;
+		let json = serde_json::to_string(&d2).unwrap();
+		assert!(json.contains("\"wastePct\":10.0") && json.contains("\"taxPct\":8.0"), "{json}");
+		assert_eq!(serde_json::from_str::<TakeoffData>(&json).unwrap(), d2);
+		// A partial estimate object fills in zeros.
+		let p: EstimateSettings = serde_json::from_str(r#"{"profitPct":12}"#).unwrap();
+		assert_eq!(p, EstimateSettings { profit_pct: 12.0, ..Default::default() });
+	}
+
+	#[test]
+	fn summary_exports_estimate_rows() {
+		use calamine::{Data, Reader, Xlsx};
+		let mut doc = doc_with_costs();
+		doc.data.categories[0].waste_pct = Some(10.0);
+		let lines = summary(&doc);
+		// No settings: header + one line, no footer.
+		let plain = summary_csv(&lines);
+		assert_eq!(plain.lines().next().unwrap(), "Item,Type,Count,Quantity,Unit,Waste %,Order qty,Volume,Unit cost,Cost,Note");
+		assert_eq!(plain.lines().nth(1).unwrap(), "\"Duplex, 20A\",Count,2,2,ea,10,2.2,,12.50,27.50,");
+		assert_eq!(plain.lines().count(), 2);
+		assert_eq!(summary_csv_with(&lines, &EstimateSettings::default()), plain);
+		let e = EstimateSettings { contingency_pct: 5.0, overhead_pct: 10.0, profit_pct: 10.0, tax_pct: 8.0 };
+		let csv = summary_csv_with(&lines, &e);
+		let labels: Vec<&str> = csv.lines().skip(2).map(|l| l.split(',').next().unwrap()).collect();
+		assert_eq!(labels, ["Subtotal", "Contingency 5%", "Overhead 10%", "Profit 10%", "Tax 8%", "Sell price", "Markup %", "Margin %"]);
+		assert_eq!(csv.lines().nth(2).unwrap(), "Subtotal,,,,,,,,,27.50,");
+		assert_eq!(csv.lines().nth(8).unwrap(), "Markup %,,,,,,,,,27.05,");
+		// By space: the same rows, one column to the right for Space.
+		let by_space = space_summary_csv_with(&summary_by_space(&doc), &e);
+		assert_eq!(by_space.lines().nth(2).unwrap(), "Subtotal,,,,,,,,,,27.50,");
+		assert_eq!(by_space.lines().count(), 10);
+		assert_eq!(space_summary_csv(&summary_by_space(&doc)).lines().count(), 2);
+		// Excel: Total row, then the estimate rows; the whole workbook uses the document's settings.
+		doc.data.estimate = e;
+		for buf in [summary_xlsx_with(&lines, &e).unwrap(), rows_xlsx(&doc, &rows(&doc)).unwrap()] {
+			let mut wb: Xlsx<_> = Xlsx::new(std::io::Cursor::new(buf)).unwrap();
+			let s = wb.worksheet_range("Summary").unwrap();
+			assert_eq!(s.height(), 11);
+			assert_eq!(s.get((2, 0)), Some(&Data::String("Total".into())));
+			assert_eq!(s.get((3, 0)), Some(&Data::String("Subtotal".into())));
+			assert_eq!(s.get((8, 0)), Some(&Data::String("Sell price".into())));
+			let sell = match s.get((8, 9)) {
+				Some(Data::Float(v)) => *v,
+				other => panic!("{other:?}"),
+			};
+			assert!((sell - 27.5 * 1.3721400).abs() < 1e-6, "{sell}");
+			assert_eq!(s.get((9, 9)), Some(&Data::Float(27.05)));
+			assert_eq!(s.get((10, 9)), Some(&Data::Float(21.29)));
+		}
 	}
 
 	#[test]

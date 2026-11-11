@@ -305,3 +305,46 @@ fn pricebook_snapshot() {
 	save(&mut h, "dark-ai-file");
 	let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The Takeoff panel with waste on an item and the Estimate footer open.
+/// `SNAP_DIR=/tmp/snaps cargo test -p takeoff-app --test snapshots estimate_snapshot -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn estimate_snapshot() {
+	let dir = std::env::temp_dir().join(format!("takeoff-est-snap-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	let pdf = dir.join("drawing.pdf");
+	let src = std::env::var("SNAP_PDF").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/drawings/symbols.pdf").into());
+	std::fs::copy(&src, &pdf).unwrap();
+	for (tag, theme) in [("dark", ThemeChoice::Dark), ("light", ThemeChoice::Light)] {
+		let mut h = harness(theme);
+		h.run_steps(3);
+		let ctx = h.ctx.clone();
+		h.state_mut().as_mut().unwrap().open(pdf.clone(), &ctx);
+		settle(&mut h, |a| a.debug_doc().is_some_and(|d| d.loaded && d.base.contains_key(&d.page)), Duration::from_secs(20));
+		if let Some(d) = h.state_mut().as_mut().unwrap().debug_doc() {
+			let _ = std::fs::remove_file(takeoff_core::sidecar::sidecar_path(&d.path));
+			let mut doc = d.doc.lock();
+			sample_takeoff(&mut doc);
+			doc.edit("t", |t| {
+				t.categories[2].unit_cost = Some(3.25);
+				t.categories[2].waste_pct = Some(10.0);
+				t.categories[1].waste_pct = Some(5.0);
+				t.estimate = EstimateSettings { contingency_pct: 5.0, overhead_pct: 10.0, profit_pct: 10.0, tax_pct: 8.0 };
+			});
+		}
+		h.state_mut().as_mut().unwrap().debug_right_tab(0);
+		h.run_steps(3);
+		save(&mut h, &format!("{tag}-estimate-collapsed"));
+		h.get_by_label("Sell price").click();
+		h.run_steps(3);
+		h.get_by_label_contains("· Margin").scroll_to_me();
+		h.run_steps(6);
+		save(&mut h, &format!("{tag}-estimate"));
+		if let Some(d) = h.state_mut().as_mut().unwrap().debug_doc() {
+			d.doc.lock().mark_saved();
+		}
+	}
+	std::fs::remove_dir_all(dir).ok();
+}

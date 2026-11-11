@@ -24,6 +24,10 @@ fn layers() -> Value {
 	json!({"type": "array", "items": {"type": "string"}, "description": "PDF layer names to hide for this call only."})
 }
 
+fn waste_pct() -> Value {
+	json!({"type": "number", "description": "Waste allowance in percent (10 = 10%): order qty = measured qty × (1 + waste). 0 clears it; leave it out (or null) to keep it."})
+}
+
 fn def(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolDef {
 	ToolDef {
 		name: name.into(),
@@ -155,12 +159,15 @@ pub fn definitions() -> Vec<ToolDef> {
 		def("create_category", "Create a takeoff item (what is being counted or measured).", json!({
 			"name": {"type": "string"}, "kind": {"type": "string", "enum": ["count", "length", "area"]},
 			"color": {"type": "string", "description": "#RRGGBB"}, "icon": {"type": "string"}, "description": {"type": "string"},
-			"legend_view": view_id(), "legend_box": bx()}), &["name"]),
-		def("update_category", "Rename or restyle a takeoff item, or store where its legend symbol is.", json!({
+			"legend_view": view_id(), "legend_box": bx(), "waste_pct": waste_pct()}), &["name"]),
+		def("update_category", "Rename or restyle a takeoff item, store where its legend symbol is, or set its waste allowance.", json!({
 			"category": {"type": "string"}, "name": {"type": "string"}, "color": {"type": "string"}, "icon": {"type": "string"},
-			"description": {"type": "string"}, "legend_view": view_id(), "legend_box": bx()}), &["category"]),
-		def("summary", "Totals per item, per space (when the drawing has spaces: named levels, units, rooms) and per page × item (counts, pending vs confirmed, summed lengths/areas), and pages with no scale. Report numbers from here, never by counting yourself.", json!({
+			"description": {"type": "string"}, "legend_view": view_id(), "legend_box": bx(), "waste_pct": waste_pct()}), &["category"]),
+		def("summary", "Totals per item, per space (when the drawing has spaces: named levels, units, rooms) and per page × item (counts, pending vs confirmed, summed lengths/areas), waste and order qty, cost, the estimate (markups to sell price) when set, and pages with no scale. Report numbers from here, never by counting yourself.", json!({
 			"page": {"type": "integer"}, "space": {"type": "string", "description": "Space name or id: totals for it and the spaces inside it only."}}), &[]),
+		def("set_estimate", "Set the estimate's markups, each in percent (10 = 10%). Only the fields given change; one undo step. They compound in this order on the cost subtotal (waste included): contingency → overhead → profit → tax. Returns subtotal, each markup in % and money, sell price, markup on cost and margin on the pre-tax price. Markup ≠ margin: margin m needs a TOTAL markup over cost of m/(1−m) (contingency and overhead count too); for a target margin, check the returned margin and adjust profit_pct. Each percent 0–1000.", json!({
+			"contingency_pct": {"type": "number"}, "overhead_pct": {"type": "number"}, "profit_pct": {"type": "number"},
+			"tax_pct": {"type": "number", "description": "Sales tax on the pre-tax total."}}), &[]),
 		def("add_annotation", "Add a review markup (not a quantity): text box, callout (box + leader tip point), cloud, rectangle, ellipse, line, arrow, polyline, polygon, highlight. Use for questions and flags to the user.", json!({
 			"view": view_id(), "kind": {"type": "string", "enum": ["text", "callout", "cloud", "rectangle", "ellipse", "line", "arrow", "polyline", "polygon", "highlight"]},
 			"box": bx(), "points": {"type": "array", "items": pt()}, "text": {"type": "string"}, "color": {"type": "string"}}), &["view", "kind"]),

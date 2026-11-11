@@ -128,6 +128,11 @@ pub struct Category {
 	/// Price per unit (each / ft / ft² …) for the cost column.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub unit_cost: Option<f64>,
+	/// Waste allowance in percent (10.0 = 10%): the order quantity is the
+	/// measured total × (1 + waste/100). Takeoff Desk extension; negative or
+	/// non-finite values count as unset (see `Category::waste`).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waste_pct: Option<f64>,
 	/// Hidden in the viewer (Bluebeam "hide markups of this subject").
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub hidden: bool,
@@ -149,11 +154,16 @@ impl Category {
 			legend_crop: None,
 			legend_region: None,
 			unit_cost: None,
+			waste_pct: None,
 			hidden: false,
 		}
 	}
 	pub fn kind(&self) -> CategoryKind {
 		self.kind.unwrap_or_default()
+	}
+	/// The usable waste percent: `waste_pct` when finite and ≥ 0, else None.
+	pub fn waste(&self) -> Option<f64> {
+		self.waste_pct.filter(|w| w.is_finite() && *w >= 0.0)
 	}
 }
 
@@ -659,6 +669,30 @@ pub struct SheetRevision {
 	pub warning: Option<String>,
 }
 
+/// Estimate markups, each in percent (10.0 = 10%), all 0 by default. See
+/// `list::estimate` for the order they apply in. Negative or non-finite
+/// values count as 0.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EstimateSettings {
+	pub contingency_pct: f64,
+	pub overhead_pct: f64,
+	pub profit_pct: f64,
+	pub tax_pct: f64,
+}
+
+impl EstimateSettings {
+	/// The settings with negative or non-finite values set to 0.
+	pub fn sanitized(&self) -> Self {
+		let f = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+		Self { contingency_pct: f(self.contingency_pct), overhead_pct: f(self.overhead_pct), profit_pct: f(self.profit_pct), tax_pct: f(self.tax_pct) }
+	}
+	/// No markups at all (exports then leave the estimate rows out).
+	pub fn is_zero(&self) -> bool {
+		*self == Self::default() || self.sanitized() == Self::default()
+	}
+}
+
 /// The whole takeoff for one drawing file (the `.takeoff.json` sidecar).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -701,6 +735,9 @@ pub struct TakeoffData {
 	/// Earlier revisions of slip-sheeted pages, oldest first (see `slip`).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub sheet_revisions: Vec<SheetRevision>,
+	/// Markups on the cost (contingency, overhead, profit, tax) for this drawing's estimate.
+	#[serde(default, skip_serializing_if = "EstimateSettings::is_zero")]
+	pub estimate: EstimateSettings,
 	/// Which version of the PDF file this takeoff goes with, within a session:
 	/// page tools and slip-sheets rewrite the file, and undo puts the matching
 	/// file back. Never saved.
@@ -729,6 +766,7 @@ impl Default for TakeoffData {
 			legends: vec![],
 			display: DisplaySettings::default(),
 			sheet_revisions: vec![],
+			estimate: EstimateSettings::default(),
 			pdf_state: 0,
 		}
 	}

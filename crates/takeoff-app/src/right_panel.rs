@@ -31,6 +31,37 @@ pub struct RightPanel {
 	pub spaces: crate::spaces::SpacesPanel,
 	/// The Price book button was clicked (the app opens the window).
 	pub open_pricebook: bool,
+	/// The footer's Estimate breakdown is expanded.
+	pub estimate_open: bool,
+}
+
+const MARKUP_MARGIN_TIP: &str = "Markup = profit ÷ cost: what you add on top of the cost.
+Margin = profit ÷ price: the share of the price you keep.
+Profit here is everything added before tax (contingency, overhead and profit).";
+
+/// A percent for display: 10 → "10", 7.5 → "7.5".
+fn pct_text(v: f64) -> String {
+	let s = format!("{v:.2}");
+	s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// A `__ %` field. Typing is one undo step, and so is a whole drag.
+fn pct_field(ui: &mut egui::Ui, doc: &OpenDoc, value: f64, label: &str, apply: impl FnOnce(&mut TakeoffData, f64)) -> egui::Response {
+	let mut v = value;
+	// Only user input changes the value: an out-of-range one (set by the AI or a
+	// hand-edited file) isn't clamped just by drawing it, and typing commits once.
+	let field = egui::DragValue::new(&mut v).speed(0.25).range(0.0..=1000.0).clamp_existing_to_range(false).update_while_editing(false);
+	let r = ui.add(field.max_decimals(2).suffix(" %"));
+	if r.drag_started() {
+		doc.doc.lock().begin_gesture(label);
+	}
+	if r.changed() {
+		doc.doc.lock().edit(label, |d| apply(d, v));
+	}
+	if r.drag_stopped() {
+		doc.doc.lock().end_gesture();
+	}
+	r
 }
 
 pub(crate) fn color_row(ui: &mut egui::Ui, current: &str) -> Option<String> {
@@ -240,6 +271,7 @@ impl RightPanel {
 
 	fn items(&mut self, ui: &mut egui::Ui, doc: &mut OpenDoc, canvas: &mut Canvas, settings: &mut Settings, book: &mut PriceBookStore, p: &Palette) {
 		let lines = crate::spaces::summary_for(&doc.doc.lock(), self.spaces.filter.as_deref());
+		let display = doc.doc.lock().data.display.clone();
 		ui.horizontal(|ui| {
 			widgets::section_label(ui, p, "Takeoff items");
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -286,7 +318,6 @@ impl RightPanel {
 			widgets::empty_state(ui, p, i::SIGMA, "No quantities yet", "Pick Count, Length or Area and click on the drawing — or ask the AI to count for you.");
 			return;
 		}
-		let mut total_cost = 0.0;
 		let mut any_cost = false;
 		for line in &lines {
 			let Some(cid) = line.category_id.clone() else {
@@ -306,10 +337,7 @@ impl RightPanel {
 				(d.data.category(&cid).cloned(), canvas.active_category.as_deref() == Some(cid.as_str()) && canvas.tool.category_kind().is_some())
 			};
 			let Some(cat) = cat else { continue };
-			if let Some(c) = line.cost {
-				total_cost += c;
-				any_cost = true;
-			}
+			any_cost |= line.cost.is_some();
 			let frame = egui::Frame::new()
 				.fill(if active { if p.dark { Color32::from_rgb(0x24, 0x1C, 0x1A) } else { Color32::from_rgb(0xFF, 0xF4, 0xEF) } } else { p.card })
 				.stroke(egui::Stroke::new(1.0, if active { p.accent } else { p.border }))
@@ -349,7 +377,10 @@ impl RightPanel {
 						}
 					}
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-						ui.menu_button(RichText::new(i::ELLIPSIS).font(theme::icon_font(14.0)), |ui| {
+						// Stays open on clicks inside, so the Cost, Waste and description
+						// fields can be clicked and typed into; its buttons close it.
+						let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+						egui::containers::menu::MenuButton::new(RichText::new(i::ELLIPSIS).font(theme::icon_font(14.0))).config(config).ui(ui, |ui| {
 							ui.set_min_width(220.0);
 							widgets::section_label(ui, p, "Color");
 							if let Some(c) = color_row(ui, &cat.color) {
@@ -394,6 +425,21 @@ impl RightPanel {
 								}
 								ui.label(format!("per {}", if unit.is_empty() { "unit".into() } else { unit }));
 							});
+							ui.horizontal(|ui| {
+								ui.label("Waste");
+								let r = pct_field(ui, doc, cat.waste().unwrap_or(0.0), "Item waste", |d, v| {
+									if let Some(x) = d.categories.iter_mut().find(|x| x.id == cid) {
+										x.waste_pct = (v > 0.0).then_some(v);
+									}
+								});
+								r.on_hover_text("Extra to order for offcuts, breakage and laps. The cost is priced on the order quantity.");
+								if line.waste_pct.is_some_and(|w| w > 0.0) && !line.unit.is_empty() {
+									let order = group_thousands(&format_quantity(line.order_qty, &line.unit, &display));
+									ui.label(RichText::new(format!("order {order}")).size(11.5).color(p.text2));
+								}
+							});
+							// Don't let the style edit below write back the old waste.
+							c2.waste_pct = doc.doc.lock().data.category(&cid).and_then(|c| c.waste_pct);
 							if let Some(e) = self.price_from_book(ui, book, &cat, p) {
 								match &e {
 									BookEdit::Apply(entry) => pricebook::apply_to_category(entry, &mut c2),
@@ -484,10 +530,18 @@ impl RightPanel {
 					}
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 						if let Some(c) = line.cost {
-							ui.label(RichText::new(format!("${}", group_thousands(&format!("{c:.2}")))).font(theme::semibold(12.5)).color(p.text2));
+							ui.label(RichText::new(pbv::money(c)).font(theme::semibold(12.5)).color(p.text2));
 						}
 					});
 				});
+				if let Some(w) = line.waste_pct.filter(|w| *w > 0.0 && !line.unit.is_empty()) {
+					ui.horizontal(|ui| {
+						ui.add_space(22.0);
+						let order = group_thousands(&format_quantity(line.order_qty, &line.unit, &display));
+						ui.label(RichText::new(format!("+{}% waste → {order}", pct_text(w))).size(11.5).color(p.text2))
+							.on_hover_text("Order quantity: the measured total plus the waste allowance (the cost is priced on it)");
+					});
+				}
 				if line.pending > 0 || line.warning.is_some() {
 					ui.horizontal(|ui| {
 						ui.add_space(22.0);
@@ -523,15 +577,80 @@ impl RightPanel {
 		}
 		if any_cost {
 			ui.add_space(6.0);
-			widgets::card(ui, p, |ui| {
-				ui.horizontal(|ui| {
-					ui.label(RichText::new("Estimated cost").font(theme::semibold(13.0)));
+			self.estimate_card(ui, doc, &lines, p);
+		}
+	}
+
+	/// The footer: the estimated cost, or the sell price once markups are set.
+	/// Click it to open the breakdown and edit the markups.
+	fn estimate_card(&mut self, ui: &mut egui::Ui, doc: &OpenDoc, lines: &[list::SummaryLine], p: &Palette) {
+		let settings = doc.doc.lock().data.estimate;
+		let e = list::estimate_lines(lines, &settings);
+		let marked_up = !settings.is_zero();
+		widgets::card(ui, p, |ui| {
+			let head = ui.horizontal(|ui| {
+				let chevron = if self.estimate_open { i::CHEVRON_DOWN } else { i::CHEVRON_RIGHT };
+				ui.add(egui::Label::new(RichText::new(chevron).font(theme::icon_font(13.0)).color(p.text2)).selectable(false));
+				let (title, amount) = match (self.estimate_open, marked_up) {
+					(true, _) => ("Estimate", None),
+					(false, true) => ("Sell price", Some(e.sell)),
+					(false, false) => ("Estimated cost", Some(e.subtotal)),
+				};
+				ui.add(egui::Label::new(RichText::new(title).font(theme::semibold(13.0))).selectable(false));
+				if let Some(v) = amount {
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-						ui.label(RichText::new(format!("${}", group_thousands(&format!("{total_cost:.2}")))).font(theme::bold(15.0)).color(p.accent));
+						ui.add(egui::Label::new(RichText::new(pbv::money(v)).font(theme::bold(15.0)).color(p.accent)).selectable(false));
 					});
+				}
+			});
+			let head = head.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+			let head = head.on_hover_text(if self.estimate_open { "Hide the estimate" } else { "Contingency, overhead, profit and tax" });
+			if head.clicked() {
+				self.estimate_open = !self.estimate_open;
+			}
+			if !self.estimate_open {
+				return;
+			}
+			ui.add_space(4.0);
+			// Amounts in a fixed-width column, so the % fields line up.
+			let amount = |ui: &mut egui::Ui, v: f64| {
+				let text = RichText::new(pbv::money(v)).size(12.5);
+				ui.allocate_ui_with_layout(egui::vec2(96.0, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text));
+			};
+			ui.horizontal(|ui| {
+				ui.label(RichText::new("Subtotal").size(12.5).color(p.text2)).on_hover_text("Unit cost × order quantity (waste included), summed");
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					amount(ui, e.subtotal);
 				});
 			});
-		}
+			type Field = fn(&mut EstimateSettings) -> &mut f64;
+			let rows: [(&str, &str, f64, Field, &str); 4] = [
+				("Contingency", "Estimate contingency", e.contingency, |s| &mut s.contingency_pct, "Percent of the subtotal"),
+				("Overhead", "Estimate overhead", e.overhead, |s| &mut s.overhead_pct, "Percent of subtotal + contingency"),
+				("Profit", "Estimate profit", e.profit, |s| &mut s.profit_pct, "Percent of the cost so far (subtotal + contingency + overhead)"),
+				("Tax", "Estimate tax", e.tax, |s| &mut s.tax_pct, "Percent of the pre-tax total"),
+			];
+			for (name, undo, v, field, tip) in rows {
+				ui.horizontal(|ui| {
+					ui.label(RichText::new(name).size(12.5).color(p.text2)).on_hover_text(tip);
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						amount(ui, v);
+						let mut s = settings;
+						pct_field(ui, doc, *field(&mut s), undo, |d, x| *field(&mut d.estimate) = x).on_hover_text(tip);
+					});
+				});
+			}
+			ui.separator();
+			ui.horizontal(|ui| {
+				ui.label(RichText::new("Sell price").font(theme::semibold(13.0)));
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					ui.label(RichText::new(pbv::money(e.sell)).font(theme::bold(15.0)).color(p.accent));
+				});
+			});
+			if let (Some(markup), Some(margin)) = (e.markup_pct, e.margin_pct) {
+				ui.label(RichText::new(format!("Markup {markup:.1}% · Margin {margin:.1}%")).size(11.5).color(p.text2)).on_hover_text(MARKUP_MARGIN_TIP);
+			}
+		});
 	}
 
 	// ── Properties tab ──────────────────────────────────────────────────

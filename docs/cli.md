@@ -18,7 +18,8 @@ takeoff rotate plans.pdf --pages 4-6 --turns 1           # in place, keeps "(ori
 takeoff delete plans.pdf --pages 7
 takeoff slip-sheet plans.pdf "plans rev C.pdf" --dry-run   # match by sheet number; drop --dry-run to swap
 
-takeoff export plans.pdf --pdf-out marked.pdf --csv markups.csv --summary quantities.csv
+takeoff export plans.pdf --pdf-out marked.pdf --csv markups.csv --summary quantities.csv  # summary ends with the estimate when set
+takeoff export plans.pdf --summary quantities.xlsx      # the summary as Excel
 takeoff export plans.pdf --xlsx takeoff.xlsx             # markups + summary sheets
 
 takeoff models list                                      # installed models + memory fit
