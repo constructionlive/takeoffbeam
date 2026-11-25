@@ -72,13 +72,20 @@ impl TakeoffApp {
 						}
 					});
 				}
-				Dialog::Viewport { page, rect, name, preset } => {
+				Dialog::Viewport { page, rect, name, preset, metric_first } => {
 					ui.label(RichText::new("Measurements inside this box use its own scale.").color(p.text2));
 					ui.add(egui::TextEdit::singleline(name).desired_width(240.0));
-					let presets: Vec<&ScalePreset> = ScalePreset::all().collect();
+					let presets = viewport_presets(*metric_first);
+					*preset = (*preset).min(presets.len() - 1);
 					egui::ComboBox::from_id_salt("vp-preset").selected_text(presets[*preset].label).width(240.0).show_ui(ui, |ui| {
-						for (k, pr) in presets.iter().enumerate() {
-							ui.selectable_value(preset, k, pr.label);
+						let mut k = 0;
+						for (title, list) in takeoff_core::units::preset_groups(*metric_first) {
+							ui.label(RichText::new(title).font(theme::semibold(11.0)).color(p.muted));
+							for pr in list {
+								ui.selectable_value(preset, k, pr.label);
+								k += 1;
+							}
+							ui.separator();
 						}
 					});
 					ui.add_space(8.0);
@@ -472,5 +479,29 @@ impl TakeoffApp {
 			});
 			self.notes_open = open;
 		}
+	}
+}
+
+/// The viewport dialog's presets, in `preset_groups` order (metric first on a metric drawing).
+pub fn viewport_presets(metric_first: bool) -> Vec<&'static ScalePreset> {
+	takeoff_core::units::preset_groups(metric_first).into_iter().flat_map(|(_, list)| list.iter()).collect()
+}
+
+/// The viewport dialog's starting preset: 1:100 on a metric drawing, 1/4" = 1'-0" otherwise.
+pub fn default_viewport_preset(metric_first: bool) -> usize {
+	let want = if metric_first { "1:100" } else { "1/4\" = 1'-0\"" };
+	viewport_presets(metric_first).iter().position(|p| p.label == want).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn viewport_default_preset_follows_the_drawing_units() {
+		assert_eq!(viewport_presets(false)[default_viewport_preset(false)].label, "1/4\" = 1'-0\"");
+		assert_eq!(viewport_presets(true)[default_viewport_preset(true)].label, "1:100");
+		// Metric first: 1:100 is near the top of the list.
+		assert!(default_viewport_preset(true) < 12);
 	}
 }

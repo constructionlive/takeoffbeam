@@ -221,7 +221,7 @@ fn run(cli: Cli) -> Result<(), String> {
 			} else {
 				println!("takeoff:");
 				for l in &lines {
-					let waste = l.waste_pct.map(|w| format!(", +{w}% waste → order {:.2} {}", l.order_qty, l.unit)).unwrap_or_default();
+					let waste = l.waste_pct.map(|w| format!(", +{w}% waste → order {}", takeoff_core::units::format_quantity(l.order_qty, &l.unit, &doc.data.display))).unwrap_or_default();
 					let cost = l.cost.map(|c| format!(", cost {c:.2}")).unwrap_or_default();
 					let warning = l.warning.as_ref().map(|w| format!(", {w}")).unwrap_or_default();
 					println!("  {:<28} {:>14}  ({} items{waste}{cost}{warning})", l.name, l.total_text, l.items);

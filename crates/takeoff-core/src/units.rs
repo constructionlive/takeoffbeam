@@ -54,17 +54,53 @@ pub const ENGINEERING: [ScalePreset; 9] = [
 	eng("1\" = 200'", 200.0),
 ];
 
-pub const METRIC: [ScalePreset; 9] = [
+/// Ratio scales, smallest first: the ISO 5455 series plus the in-between scales
+/// common on Canadian and architectural metric drawings (1:25, 1:75, 1:125, 1:250).
+pub const METRIC: [ScalePreset; 13] = [
 	metric("1:1", 1.0),
 	metric("1:5", 5.0),
 	metric("1:10", 10.0),
 	metric("1:20", 20.0),
+	metric("1:25", 25.0),
 	metric("1:50", 50.0),
+	metric("1:75", 75.0),
 	metric("1:100", 100.0),
+	metric("1:125", 125.0),
 	metric("1:200", 200.0),
+	metric("1:250", 250.0),
 	metric("1:500", 500.0),
 	metric("1:1000", 1000.0),
 ];
+
+/// The preset groups for a picker, titled: Architectural, Engineering, Metric, or
+/// with `metric_first` Metric first, so a metric drawing doesn't scroll past the
+/// imperial lists to reach 1:100.
+pub fn preset_groups(metric_first: bool) -> [(&'static str, &'static [ScalePreset]); 3] {
+	let arch = ("Architectural", &ARCHITECTURAL[..]);
+	let eng = ("Engineering", &ENGINEERING[..]);
+	let met = ("Metric", &METRIC[..]);
+	if metric_first { [met, arch, eng] } else { [arch, eng, met] }
+}
+
+/// True for metric length units (m, cm, mm, km).
+pub fn is_metric_unit(unit: &str) -> bool {
+	matches!(unit, "m" | "cm" | "mm" | "km")
+}
+
+/// Whether the drawing works in metric: more of its page and viewport scales are in
+/// metric units than imperial ones. False with no scales yet.
+pub fn prefers_metric(data: &crate::model::TakeoffData) -> bool {
+	let units = data.page_scales.iter().map(|s| s.unit.as_str()).chain(data.viewports.iter().map(|v| v.scale.unit.as_str()));
+	let (mut metric, mut imperial) = (0, 0);
+	for u in units {
+		if is_metric_unit(u) {
+			metric += 1;
+		} else if length_factor(u, "m").is_some() {
+			imperial += 1;
+		}
+	}
+	metric > imperial
+}
 
 impl ScalePreset {
 	/// The preset as a stored calibration for a page `width_pt` wide.
@@ -182,7 +218,7 @@ mod tests {
 	fn metric_preset() {
 		// A1 width 841 mm at 1:100 = 84.1 m.
 		let w_pt = 841.0 / 25.4 * 72.0;
-		let s = METRIC[5].to_page_scale(1, w_pt);
+		let s = METRIC.iter().find(|p| p.label == "1:100").unwrap().to_page_scale(1, w_pt);
 		let upp = scale_units_per_px(&s, 1000.0, 700.0).unwrap();
 		assert!((upp * 1000.0 - 84.1).abs() < 1e-9);
 	}
@@ -200,5 +236,45 @@ mod tests {
 		assert_eq!(group_thousands("12345.67 ft"), "12,345.67 ft");
 		assert_eq!(group_thousands("-1234"), "-1,234");
 		assert_eq!(group_thousands("999"), "999");
+	}
+
+	#[test]
+	fn metric_presets_are_sorted_and_complete() {
+		let labels: Vec<&str> = METRIC.iter().map(|p| p.label).collect();
+		for want in ["1:20", "1:25", "1:50", "1:75", "1:100", "1:125", "1:200", "1:250", "1:500", "1:1000"] {
+			assert!(labels.contains(&want), "missing {want}");
+		}
+		assert!(METRIC.windows(2).all(|w| w[0].real < w[1].real), "{labels:?}");
+		for p in &METRIC {
+			assert_eq!(p.label, format!("1:{}", p.real), "label matches its ratio");
+		}
+		// 1:75 on an A1 sheet (841 mm wide) = 63.075 m.
+		let w_pt = 841.0 / 25.4 * 72.0;
+		let s = METRIC.iter().find(|p| p.label == "1:75").unwrap().to_page_scale(1, w_pt);
+		let upp = scale_units_per_px(&s, 1000.0, 700.0).unwrap();
+		assert!((upp * 1000.0 - 63.075).abs() < 1e-9);
+	}
+
+	#[test]
+	fn preset_groups_put_metric_first_when_asked() {
+		let titles = |g: [(&'static str, &'static [ScalePreset]); 3]| g.map(|(t, _)| t);
+		assert_eq!(titles(preset_groups(false)), ["Architectural", "Engineering", "Metric"]);
+		assert_eq!(titles(preset_groups(true)), ["Metric", "Architectural", "Engineering"]);
+		assert_eq!(preset_groups(true)[0].1.len(), METRIC.len());
+		assert_eq!(ScalePreset::all().count(), ARCHITECTURAL.len() + ENGINEERING.len() + METRIC.len());
+	}
+
+	#[test]
+	fn prefers_metric_follows_the_page_scales() {
+		use crate::model::TakeoffData;
+		let mut d = TakeoffData::default();
+		assert!(!prefers_metric(&d), "no scales: imperial default");
+		d.page_scales.push(METRIC[7].to_page_scale(1, 2000.0));
+		assert!(prefers_metric(&d));
+		d.page_scales.push(ARCHITECTURAL[5].to_page_scale(2, 2000.0));
+		assert!(!prefers_metric(&d), "a tie stays imperial");
+		d.page_scales.push(METRIC[3].to_page_scale(3, 2000.0));
+		assert!(prefers_metric(&d));
+		assert!(is_metric_unit("mm") && !is_metric_unit("ft"));
 	}
 }

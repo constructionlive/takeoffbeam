@@ -525,7 +525,7 @@ impl TakeoffApp {
 				};
 				match &scale {
 					Some(s) => {
-						ui.label(RichText::new(format!("{} {}", i::SCALING, describe_scale(s, w_pt))).size(12.0).color(p.text2));
+						ui.label(RichText::new(format!("{} {}", i::SCALING, describe_scale(s, w_pt, h_pt))).size(12.0).color(p.text2));
 					}
 					None => {
 						if ui.add(egui::Button::new(RichText::new(format!("{} No scale — set one", i::CIRCLE_ALERT)).size(12.0).color(p.warning)).frame(false)).clicked() {

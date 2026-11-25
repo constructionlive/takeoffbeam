@@ -216,6 +216,10 @@ pub struct SummaryLine {
 	/// The item's waste allowance in percent (10.0 = 10%), when set and valid.
 	pub waste_pct: Option<f64>,
 	/// What to order, in `unit`: `total × (1 + waste_pct/100)`; equals `total` without waste.
+	/// In the whole-drawing [`summary`] a count item's order is rounded up to whole pieces
+	/// (you can't order 61.2 doors). Partial summaries ([`summary_where`], each space of
+	/// [`summary_by_space`]) carry the unrounded share instead, because the order is placed
+	/// once for the drawing: 5 rooms × 1 door at 10% is 6 doors, not 5 × 2.
 	pub order_qty: f64,
 	pub unit_cost: Option<f64>,
 	/// `unit_cost × order_qty` (waste included).
@@ -224,12 +228,20 @@ pub struct SummaryLine {
 	pub warning: Option<String>,
 }
 
+/// The whole drawing's summary: what gets ordered, count orders rounded up to whole pieces.
 pub fn summary(doc: &Document) -> Vec<SummaryLine> {
-	summary_where(doc, |_, _| true)
+	summary_lines(doc, |_, _| true, true)
 }
 
-/// The summary of only the marks and measurements `keep(id, page)` lets through.
+/// The summary of only the marks and measurements `keep(id, page)` lets through: a share
+/// of the drawing, so count orders are NOT rounded up (the order is placed once, in
+/// [`summary`]); the shares add up to the whole drawing's unrounded order.
 pub fn summary_where(doc: &Document, keep: impl Fn(&str, u32) -> bool) -> Vec<SummaryLine> {
+	summary_lines(doc, keep, false)
+}
+
+/// `whole`: round count orders up (the whole drawing); otherwise the unrounded share.
+fn summary_lines(doc: &Document, keep: impl Fn(&str, u32) -> bool, whole: bool) -> Vec<SummaryLine> {
 	let d = &doc.data;
 	let disp = &d.display;
 	let mut out: Vec<SummaryLine> = Vec::new();
@@ -275,7 +287,7 @@ pub fn summary_where(doc: &Document, keep: impl Fn(&str, u32) -> bool) -> Vec<Su
 		let items = if kind == CategoryKind::Count { marks.len() } else { meas.len() };
 		let unit_cost = c.and_then(|c| c.unit_cost);
 		let waste_pct = c.and_then(Category::waste);
-		let order = order_qty(total, waste_pct);
+		let order = if whole { order_qty(total, waste_pct, kind) } else { raw_order_qty(total, waste_pct) };
 		out.push(SummaryLine {
 			category_id: cid,
 			name: c.map(|c| c.name.clone()).unwrap_or_else(|| "Ungrouped".into()),
@@ -298,12 +310,40 @@ pub fn summary_where(doc: &Document, keep: impl Fn(&str, u32) -> bool) -> Vec<Su
 }
 
 /// The quantity to order: `total × (1 + waste_pct/100)`. Negative or
-/// non-finite waste counts as none, so this returns `total` then.
-pub fn order_qty(total: f64, waste_pct: Option<f64>) -> f64 {
+/// non-finite waste counts as none, so this returns `total` then. Count items
+/// order whole units: the result is rounded up (60 doors + 2% → 61, not 61.2),
+/// so the cost, the summary and every export price whole pieces.
+pub fn order_qty(total: f64, waste_pct: Option<f64>, kind: CategoryKind) -> f64 {
+	let q = raw_order_qty(total, waste_pct);
+	if kind == CategoryKind::Count { ceil_count(q) } else { q }
+}
+
+/// `total × (1 + waste_pct/100)`, never rounded: a share of an order, or what is
+/// summed across spaces or drawings before rounding up once.
+pub fn raw_order_qty(total: f64, waste_pct: Option<f64>) -> f64 {
 	match waste_pct.filter(|w| w.is_finite() && *w >= 0.0) {
 		Some(w) => total * (1.0 + w / 100.0),
 		None => total,
 	}
+}
+
+/// Rounds a piece count up to a whole number, ignoring float noise: 61.000000001
+/// stays 61 and 60 × 1.0 stays 60, while 61.2 becomes 62.
+pub fn ceil_count(v: f64) -> f64 {
+	if !v.is_finite() {
+		return v;
+	}
+	(v - 1e-6).ceil().max(0.0)
+}
+
+/// A quantity for export: whole numbers for counts ("ea"), two decimals otherwise,
+/// so a CSV reads 237.07, not 237.07040946740833.
+pub fn export_qty(v: f64, unit: &str) -> f64 {
+	if unit == "ea" { v.round() } else { round2(v) }
+}
+
+fn round2(v: f64) -> f64 {
+	(v * 100.0).round() / 100.0
 }
 
 /// The estimate built on the summary's cost. Money in the drawing's currency;
@@ -427,6 +467,12 @@ fn row_table(doc: &Document, rows: &[MarkupRow]) -> (Vec<String>, Vec<Vec<Cell>>
 }
 
 fn summary_table(lines: &[SummaryLine]) -> (Vec<String>, Vec<Vec<Cell>>) {
+	summary_table_of(lines, false)
+}
+
+/// `shares`: the lines are parts of an order (per space), so a count's order quantity
+/// keeps two decimals (1.1 ea) instead of whole pieces.
+fn summary_table_of(lines: &[SummaryLine], shares: bool) -> (Vec<String>, Vec<Vec<Cell>>) {
 	let body = lines
 		.iter()
 		.map(|l| {
@@ -434,13 +480,13 @@ fn summary_table(lines: &[SummaryLine]) -> (Vec<String>, Vec<Vec<Cell>>) {
 				Cell::text(l.name.clone()),
 				Cell::text(format!("{:?}", l.kind)),
 				Cell::Num(l.items as f64),
-				Cell::Num(l.total),
+				Cell::Num(export_qty(l.total, &l.unit)),
 				Cell::text(l.unit.clone()),
 				l.waste_pct.map(|w| Cell::Num(round4(w))).unwrap_or(Cell::Empty),
-				Cell::Num(round4(l.order_qty)),
-				l.volume.map(Cell::Num).unwrap_or(Cell::Empty),
+				Cell::Num(if shares { round2(l.order_qty) } else { export_qty(l.order_qty, &l.unit) }),
+				l.volume.map(|v| Cell::Num(round2(v))).unwrap_or(Cell::Empty),
 				l.unit_cost.map(Cell::Money).unwrap_or(Cell::Empty),
-				l.cost.map(Cell::Money).unwrap_or(Cell::Empty),
+				l.cost.map(|v| Cell::Money(round2(v))).unwrap_or(Cell::Empty),
 				Cell::text(l.warning.clone().unwrap_or_default()),
 			]
 		})
@@ -448,7 +494,7 @@ fn summary_table(lines: &[SummaryLine]) -> (Vec<String>, Vec<Vec<Cell>>) {
 	(SUMMARY_HEADER.iter().map(|s| s.to_string()).collect(), body)
 }
 
-/// Four decimals, so 3 × 1.1 exports as 3.3, not 3.3000000000000003.
+/// Four decimals, so a waste of 7.5% exports as 7.5, not 7.500000000000001.
 fn round4(v: f64) -> f64 {
 	(v * 10_000.0).round() / 10_000.0
 }
@@ -467,7 +513,6 @@ fn estimate_footer(lines: &[SummaryLine], settings: &EstimateSettings) -> Vec<Ve
 	}
 	let e = settings.sanitized();
 	let t = estimate_lines(lines, settings);
-	let round2 = |v: f64| (v * 100.0).round() / 100.0;
 	let rows = [
 		("Subtotal".to_string(), Cell::Money(t.subtotal)),
 		(format!("Contingency {}%", pct_label(e.contingency_pct)), Cell::Money(t.contingency)),
@@ -497,7 +542,8 @@ pub struct SpaceSummary {
 	pub color: String,
 	pub page: Option<u32>,
 	pub depth: usize,
-	/// Only the items with something in this space.
+	/// Only the items with something in this space. Shares of the drawing's order, so a
+	/// count's `order_qty` and `cost` aren't rounded up to whole pieces here.
 	pub lines: Vec<SummaryLine>,
 }
 
@@ -654,18 +700,66 @@ pub fn summary_xlsx_with(lines: &[SummaryLine], estimate: &EstimateSettings) -> 
 	wb.save_to_buffer().map_err(xlsx_err)
 }
 
-/// The summary per space as a table: a Space column, then the summary's columns.
+/// The summary per space as a table: a Space column, then the summary's columns. Each
+/// space's count orders are unrounded shares; one "All spaces" row per count item then
+/// carries the round-up to whole pieces, so the Order qty and Cost columns add up to the
+/// whole drawing's.
 fn space_summary_table(groups: &[SpaceSummary]) -> (Vec<String>, Vec<Vec<Cell>>) {
 	let (mut header, _) = summary_table(&[]);
 	header.insert(0, "Space".into());
-	let body = groups
+	let mut body: Vec<Vec<Cell>> = groups
 		.iter()
-		.flat_map(|g| summary_table(&g.lines).1.into_iter().map(|mut cells| {
+		.flat_map(|g| summary_table_of(&g.lines, true).1.into_iter().map(|mut cells| {
 			cells.insert(0, Cell::text(g.name.clone()));
 			cells
 		}))
 		.collect();
+	for w in whole_lines(groups) {
+		let shares: f64 = groups.iter().flat_map(|g| &g.lines).filter(|l| l.category_id == w.category_id && l.name == w.name && l.kind == w.kind).map(|l| l.order_qty).sum();
+		let up = w.order_qty - shares;
+		if w.kind == CategoryKind::Count && up > 1e-9 {
+			let mut cells = vec![Cell::Empty; header.len()];
+			cells[0] = Cell::text("All spaces");
+			cells[1] = Cell::text(w.name.clone());
+			cells[2] = Cell::text(format!("{:?}", w.kind));
+			cells[5] = Cell::text(w.unit.clone());
+			cells[7] = Cell::Num(round2(up));
+			if let Some(u) = w.unit_cost {
+				cells[9] = Cell::Money(u);
+				cells[10] = Cell::Money(round2(u * up));
+			}
+			cells[11] = Cell::text("round-up to whole pieces");
+			body.push(cells);
+		}
+	}
 	(header, body)
+}
+
+/// The whole drawing's summary lines rebuilt from the per-space shares: totals added
+/// per item, then the order rounded up once. Equals [`summary`]'s quantities and costs.
+fn whole_lines(groups: &[SpaceSummary]) -> Vec<SummaryLine> {
+	let mut out: Vec<SummaryLine> = Vec::new();
+	for l in groups.iter().flat_map(|g| &g.lines) {
+		match out.iter_mut().find(|o| o.category_id == l.category_id && o.name == l.name && o.kind == l.kind) {
+			Some(o) => {
+				o.items += l.items;
+				o.pending += l.pending;
+				o.total += l.total;
+				if let Some(v) = l.volume {
+					*o.volume.get_or_insert(0.0) += v;
+				}
+				if l.warning.is_some() {
+					o.warning = l.warning.clone();
+				}
+			}
+			None => out.push(l.clone()),
+		}
+	}
+	for o in &mut out {
+		o.order_qty = order_qty(o.total, o.waste_pct, o.kind);
+		o.cost = o.unit_cost.map(|u| u * o.order_qty);
+	}
+	out
 }
 
 /// The summary per space as CSV: a Space column, then the summary's columns.
@@ -675,11 +769,11 @@ pub fn space_summary_csv(groups: &[SpaceSummary]) -> String {
 
 /// `space_summary_csv` plus the estimate rows (Subtotal … Margin %) at the end when any
 /// of `estimate`'s percents is non-zero: label in the first column, amount under Cost.
-/// The groups add up to the whole summary, so the estimate is that of every line.
+/// The estimate is the whole drawing's: the groups' shares are added up per item and
+/// rounded up once, exactly as [`estimate`] does.
 pub fn space_summary_csv_with(groups: &[SpaceSummary], estimate: &EstimateSettings) -> String {
 	let (header, mut body) = space_summary_table(groups);
-	let all: Vec<SummaryLine> = groups.iter().flat_map(|g| g.lines.iter().cloned()).collect();
-	body.extend(estimate_footer(&all, estimate).into_iter().map(|mut cells| {
+	body.extend(estimate_footer(&whole_lines(groups), estimate).into_iter().map(|mut cells| {
 		cells.insert(1, Cell::Empty);
 		cells
 	}));
@@ -798,11 +892,13 @@ mod tests {
 
 	#[test]
 	fn waste_sets_order_qty_and_cost() {
-		assert_eq!(order_qty(20.0, None), 20.0);
-		assert_eq!(order_qty(20.0, Some(0.0)), 20.0);
-		assert!((order_qty(20.0, Some(10.0)) - 22.0).abs() < 1e-9);
-		assert_eq!(order_qty(20.0, Some(-5.0)), 20.0, "negative waste ignored");
-		assert_eq!(order_qty(20.0, Some(f64::NAN)), 20.0, "NaN waste ignored");
+		use CategoryKind::{Area, Length};
+		assert_eq!(order_qty(20.0, None, Length), 20.0);
+		assert_eq!(order_qty(20.0, Some(0.0), Length), 20.0);
+		assert!((order_qty(20.0, Some(10.0), Length) - 22.0).abs() < 1e-9);
+		assert!((order_qty(12.5, Some(10.0), Area) - 13.75).abs() < 1e-9, "areas aren't rounded");
+		assert_eq!(order_qty(20.0, Some(-5.0), Length), 20.0, "negative waste ignored");
+		assert_eq!(order_qty(20.0, Some(f64::NAN), Length), 20.0, "NaN waste ignored");
 		let mut doc = doc_with_costs();
 		let l = &summary(&doc)[0];
 		assert_eq!((l.waste_pct, l.order_qty, l.cost), (None, 2.0, Some(25.0)));
@@ -810,32 +906,101 @@ mod tests {
 		let l = &summary(&doc)[0];
 		assert_eq!(l.total, 2.0, "the measured total doesn't change");
 		assert_eq!(l.waste_pct, Some(10.0));
-		assert!((l.order_qty - 2.2).abs() < 1e-9);
-		assert!((l.cost.unwrap() - 27.5).abs() < 1e-9, "cost = unit cost × order qty");
+		assert_eq!(l.order_qty, 3.0, "2 × 1.1 = 2.2 → order 3 whole pieces");
+		assert_eq!(l.cost, Some(37.5), "cost = unit cost × order qty");
 		doc.data.categories[0].waste_pct = Some(f64::INFINITY);
 		assert_eq!(summary(&doc)[0].waste_pct, None);
 		doc.data.categories[0].waste_pct = Some(150.0);
-		assert!((summary(&doc)[0].order_qty - 5.0).abs() < 1e-9, "over 100% allowed");
+		assert_eq!(summary(&doc)[0].order_qty, 5.0, "over 100% allowed");
 	}
 
 	#[test]
-	fn order_qty_exports_without_float_noise() {
-		use calamine::{Data, Reader, Xlsx};
+	fn count_order_qty_rounds_up_to_whole_pieces() {
+		use CategoryKind::Count;
+		assert_eq!(order_qty(60.0, Some(2.0), Count), 62.0, "61.2 doors → order 62");
+		assert_eq!(order_qty(60.0, None, Count), 60.0);
+		assert_eq!(order_qty(60.0, Some(0.0), Count), 60.0);
+		assert_eq!(order_qty(20.0, Some(10.0), Count), 22.0, "20 × 1.1 = 22.000000000000004 stays 22");
+		assert_eq!(order_qty(100.0, Some(7.0), Count), 107.0, "100 × 1.07 = 107.00000000000001 stays 107");
+		assert_eq!(order_qty(0.0, Some(10.0), Count), 0.0);
+		assert_eq!(ceil_count(61.000000001), 61.0);
+		assert_eq!(ceil_count(61.01), 62.0);
+		// The repro: 60 doors, 2% waste, $1,850/ea → 62 × 1850 everywhere.
 		let mut doc = doc_with_costs();
-		doc.data.categories[0].unit_cost = Some(1.0);
-		doc.data.categories[0].waste_pct = Some(15.0);
 		let first = doc.data.marks[0].clone();
-		doc.data.marks.extend((2..7).map(|i| Mark { id: format!("m{i}"), ..first.clone() }));
+		doc.data.marks = (0..60).map(|i| Mark { id: format!("m{i}"), ..first.clone() }).collect();
+		doc.data.categories[0].unit_cost = Some(1850.0);
+		doc.data.categories[0].waste_pct = Some(2.0);
 		let lines = summary(&doc);
-		assert_ne!(lines[0].order_qty, 8.05, "in memory: 7 × 1.15 has float noise");
+		assert_eq!((lines[0].total, lines[0].order_qty, lines[0].cost), (60.0, 62.0, Some(114_700.0)));
+		assert_eq!(estimate(&doc).subtotal, 114_700.0);
 		let csv = summary_csv(&lines);
-		assert!(csv.lines().nth(1).unwrap().contains(",15,8.05,"), "{csv}");
-		let mut wb: Xlsx<_> = Xlsx::new(std::io::Cursor::new(summary_xlsx(&lines).unwrap())).unwrap();
-		let s = wb.worksheet_range("Summary").unwrap();
-		assert_eq!(s.get((1, 6)), Some(&Data::Float(8.05)));
+		assert_eq!(csv.lines().nth(1).unwrap(), "\"Duplex, 20A\",Count,60,60,ea,2,62,,1850.00,114700.00,", "{csv}");
+	}
+
+	#[test]
+	fn by_space_rounds_up_once_and_matches_the_whole_estimate() {
+		// 5 rooms × 1 door, 10% waste, $1,850/ea: the drawing orders ceil(5.5) = 6 → $11,100.
+		let mut doc = doc_with_costs();
+		let first = doc.data.marks[0].clone();
+		doc.data.marks = (0..5).map(|i| Mark { id: format!("m{i}"), page: 1, x: 0.1 + 0.15 * i as f64, y: 0.5, ..first.clone() }).collect();
+		doc.data.categories[0].unit_cost = Some(1850.0);
 		doc.data.categories[0].waste_pct = Some(10.0);
-		doc.data.marks.truncate(3);
-		assert!(summary_csv(&summary(&doc)).contains(",10,3.3,"));
+		for i in 0..5 {
+			let x = 0.05 + 0.15 * i as f64;
+			doc.data.spaces.push(Space { id: format!("s{i}"), page: 1, name: format!("Room {i}"), color: "#34D399".into(), points: vec![Point { x, y: 0.4 }, Point { x: x + 0.1, y: 0.4 }, Point { x: x + 0.1, y: 0.6 }, Point { x, y: 0.6 }], hidden: false, meta: Default::default() });
+		}
+		let whole = summary(&doc);
+		assert_eq!((whole[0].order_qty, whole[0].cost), (6.0, Some(11_100.0)));
+		let groups = summary_by_space(&doc);
+		assert_eq!(groups.len(), 5, "one door per room");
+		for g in &groups {
+			assert!((g.lines[0].order_qty - 1.1).abs() < 1e-9, "a room's share isn't rounded up");
+		}
+		let e = EstimateSettings { contingency_pct: 5.0, overhead_pct: 10.0, profit_pct: 10.0, tax_pct: 8.0 };
+		doc.data.estimate = e;
+		let t = estimate(&doc);
+		let csv = space_summary_csv_with(&groups, &e);
+		let row = |label: &str| csv.lines().find(|l| l.starts_with(label)).unwrap_or_else(|| panic!("{label}: {csv}")).to_string();
+		assert_eq!(row("Subtotal"), format!("Subtotal,,,,,,,,,,{:.2},", t.subtotal));
+		assert_eq!(row("Subtotal"), "Subtotal,,,,,,,,,,11100.00,");
+		assert_eq!(row("Sell price"), format!("Sell price,,,,,,,,,,{:.2},", t.sell));
+		assert_eq!(csv.lines().nth(1).unwrap(), "Room 0,\"Duplex, 20A\",Count,1,1,ea,10,1.1,,1850.00,2035.00,", "{csv}");
+		// The round-up row makes the Order qty and Cost columns add up to the drawing's.
+		assert_eq!(row("All spaces"), "All spaces,\"Duplex, 20A\",Count,,,ea,,0.5,,1850.00,925.00,round-up to whole pieces");
+		// Excel's By space Total row = the whole drawing's cost.
+		use calamine::{Data, Reader, Xlsx};
+		let mut wb: Xlsx<_> = Xlsx::new(std::io::Cursor::new(rows_xlsx(&doc, &rows(&doc)).unwrap())).unwrap();
+		let s = wb.worksheet_range("By space").unwrap();
+		let total = (0..s.height()).find(|&r| s.get((r, 0)) == Some(&Data::String("Total".into()))).unwrap();
+		assert_eq!(s.get((total, 10)), Some(&Data::Float(11_100.0)));
+		// No waste: shares are whole already, no round-up row.
+		doc.data.categories[0].waste_pct = None;
+		assert!(!space_summary_csv(&summary_by_space(&doc)).contains("All spaces"));
+	}
+
+	#[test]
+	fn summary_exports_round_quantities() {
+		use calamine::{Data, Reader, Xlsx};
+		let mut l = line_costing(100.0);
+		l.kind = CategoryKind::Area;
+		l.unit = "ft²".into();
+		l.total = 237.07040946740833;
+		l.waste_pct = Some(7.5);
+		l.order_qty = order_qty(l.total, l.waste_pct, l.kind);
+		l.volume = Some(19.755867455617);
+		l.unit_cost = Some(1.25);
+		l.cost = Some(l.order_qty * 1.25);
+		let csv = summary_csv(&[l.clone()]);
+		assert_eq!(csv.lines().nth(1).unwrap(), "All,Area,1,237.07,ft²,7.5,254.85,19.76,1.25,318.56,", "{csv}");
+		let mut wb: Xlsx<_> = Xlsx::new(std::io::Cursor::new(summary_xlsx(&[l]).unwrap())).unwrap();
+		let s = wb.worksheet_range("Summary").unwrap();
+		assert_eq!(s.get((1, 3)), Some(&Data::Float(237.07)));
+		assert_eq!(s.get((1, 6)), Some(&Data::Float(254.85)));
+		assert_eq!(s.get((1, 7)), Some(&Data::Float(19.76)));
+		assert_eq!(s.get((1, 9)), Some(&Data::Float(318.56)));
+		assert_eq!(export_qty(2.9999999, "ea"), 3.0);
+		assert_eq!(export_qty(12.3456, "m"), 12.35);
 	}
 
 	fn line_costing(cost: f64) -> SummaryLine {
@@ -913,20 +1078,23 @@ mod tests {
 		// No settings: header + one line, no footer.
 		let plain = summary_csv(&lines);
 		assert_eq!(plain.lines().next().unwrap(), "Item,Type,Count,Quantity,Unit,Waste %,Order qty,Volume,Unit cost,Cost,Note");
-		assert_eq!(plain.lines().nth(1).unwrap(), "\"Duplex, 20A\",Count,2,2,ea,10,2.2,,12.50,27.50,");
+		assert_eq!(plain.lines().nth(1).unwrap(), "\"Duplex, 20A\",Count,2,2,ea,10,3,,12.50,37.50,");
 		assert_eq!(plain.lines().count(), 2);
 		assert_eq!(summary_csv_with(&lines, &EstimateSettings::default()), plain);
 		let e = EstimateSettings { contingency_pct: 5.0, overhead_pct: 10.0, profit_pct: 10.0, tax_pct: 8.0 };
 		let csv = summary_csv_with(&lines, &e);
 		let labels: Vec<&str> = csv.lines().skip(2).map(|l| l.split(',').next().unwrap()).collect();
 		assert_eq!(labels, ["Subtotal", "Contingency 5%", "Overhead 10%", "Profit 10%", "Tax 8%", "Sell price", "Markup %", "Margin %"]);
-		assert_eq!(csv.lines().nth(2).unwrap(), "Subtotal,,,,,,,,,27.50,");
+		assert_eq!(csv.lines().nth(2).unwrap(), "Subtotal,,,,,,,,,37.50,");
 		assert_eq!(csv.lines().nth(8).unwrap(), "Markup %,,,,,,,,,27.05,");
-		// By space: the same rows, one column to the right for Space.
+		// By space: the 2.2 ea share, a 0.8 ea round-up row, then the same estimate rows,
+		// one column to the right for Space.
 		let by_space = space_summary_csv_with(&summary_by_space(&doc), &e);
-		assert_eq!(by_space.lines().nth(2).unwrap(), "Subtotal,,,,,,,,,,27.50,");
-		assert_eq!(by_space.lines().count(), 10);
-		assert_eq!(space_summary_csv(&summary_by_space(&doc)).lines().count(), 2);
+		assert_eq!(by_space.lines().nth(1).unwrap(), "No space,\"Duplex, 20A\",Count,2,2,ea,10,2.2,,12.50,27.50,");
+		assert_eq!(by_space.lines().nth(2).unwrap(), "All spaces,\"Duplex, 20A\",Count,,,ea,,0.8,,12.50,10.00,round-up to whole pieces");
+		assert_eq!(by_space.lines().nth(3).unwrap(), "Subtotal,,,,,,,,,,37.50,");
+		assert_eq!(by_space.lines().count(), 11);
+		assert_eq!(space_summary_csv(&summary_by_space(&doc)).lines().count(), 3);
 		// Excel: Total row, then the estimate rows; the whole workbook uses the document's settings.
 		doc.data.estimate = e;
 		for buf in [summary_xlsx_with(&lines, &e).unwrap(), rows_xlsx(&doc, &rows(&doc)).unwrap()] {
@@ -940,7 +1108,7 @@ mod tests {
 				Some(Data::Float(v)) => *v,
 				other => panic!("{other:?}"),
 			};
-			assert!((sell - 27.5 * 1.3721400).abs() < 1e-6, "{sell}");
+			assert!((sell - 37.5 * 1.3721400).abs() < 1e-6, "{sell}");
 			assert_eq!(s.get((9, 9)), Some(&Data::Float(27.05)));
 			assert_eq!(s.get((10, 9)), Some(&Data::Float(21.29)));
 		}

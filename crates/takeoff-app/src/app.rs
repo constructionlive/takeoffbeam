@@ -31,7 +31,8 @@ mod sets;
 
 enum Dialog {
 	Calibrate { page: u32, p1: Point, p2: Point, text: String, unit: String, error: Option<String>, all_pages: bool },
-	Viewport { page: u32, rect: (f64, f64, f64, f64), name: String, preset: usize },
+	/// `preset` indexes `viewport_presets(metric_first)`.
+	Viewport { page: u32, rect: (f64, f64, f64, f64), name: String, preset: usize, metric_first: bool },
 	Depth { id: String, value: String },
 	Split { mode: usize, every: u32, ranges: String, error: Option<String> },
 	Merge { files: Vec<PathBuf>, error: Option<String> },
@@ -328,8 +329,12 @@ impl TakeoffApp {
 					self.dialog = Some(Dialog::Calibrate { page, p1, p2, text: String::new(), unit, error: None, all_pages: false });
 				}
 				CanvasRequest::Viewport { page, rect } => {
-					let n = self.docs.get(self.active).map(|d| d.doc.lock().data.viewports.len() + 1).unwrap_or(1);
-					self.dialog = Some(Dialog::Viewport { page, rect, name: format!("Detail {n}"), preset: 5 });
+					let (n, metric_first) = self.docs.get(self.active).map(|d| {
+						let d = d.doc.lock();
+						(d.data.viewports.len() + 1, takeoff_core::units::prefers_metric(&d.data))
+					}).unwrap_or((1, false));
+					let preset = dialogs::default_viewport_preset(metric_first);
+					self.dialog = Some(Dialog::Viewport { page, rect, name: format!("Detail {n}"), preset, metric_first });
 				}
 				CanvasRequest::Depth { id } => self.dialog = Some(Dialog::Depth { id, value: String::new() }),
 				CanvasRequest::Status(s) => self.toast(s, false),

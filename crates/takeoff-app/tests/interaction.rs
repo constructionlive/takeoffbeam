@@ -518,3 +518,85 @@ fn crash_notice_dismisses_and_help_has_logs() {
 	assert!(h.query_by_label_contains("Copy diagnostics").is_some());
 	assert!(h.query_by_label_contains("Show logs").is_some());
 }
+
+fn key(h: &mut H, key: egui::Key) {
+	h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+	h.step();
+	h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+	pump(h, 3);
+}
+
+fn type_text(h: &mut H, text: &str) {
+	h.event(Event::Text(text.into()));
+	pump(h, 3);
+}
+
+fn cat_name(h: &mut H, id: &str) -> String {
+	app(h).debug_doc().unwrap().doc.lock().data.category(id).unwrap().name.clone()
+}
+
+/// Renaming an item: the old name is selected (typing replaces it), Enter
+/// commits, Escape cancels, and the keyboard goes back to the tool shortcuts.
+#[test]
+fn item_rename_commits_and_releases_keyboard() {
+	let pdf = std::path::PathBuf::from("/Users/office/Downloads/27-10 DRAWING_A.pdf");
+	if !pdf.exists() {
+		return;
+	}
+	let dir = std::env::temp_dir().join(format!("takeoff-ui-rename-{}", std::process::id()));
+	std::fs::create_dir_all(&dir).unwrap();
+	let copy = dir.join("plan.pdf");
+	std::fs::copy(&pdf, &copy).unwrap();
+	let mut h = harness();
+	pump(&mut h, 2);
+	let ctx = h.ctx.clone();
+	app(&mut h).open(copy.clone(), &ctx);
+	wait_loaded(&mut h);
+	app(&mut h).debug_right_tab(0);
+	pump(&mut h, 4);
+
+	// "+ New" → Area item opens the rename field on the new item.
+	// The Takeoff panel's "+ New" (the Spaces card has one too): the one whose menu offers items.
+	let news: Vec<_> = h.query_all_by_label_contains("New").map(|n| n.rect().center()).collect();
+	for new in news {
+		click(&mut h, new);
+		pump(&mut h, 3);
+		if let Some(area) = h.query_by_label_contains("Area item") {
+			let area = area.rect().center();
+			click(&mut h, area);
+			break;
+		}
+		key(&mut h, egui::Key::Escape);
+	}
+	pump(&mut h, 3);
+	let id = app(&mut h).debug_canvas().active_category.clone().expect("new item is active");
+	assert_eq!(cat_name(&mut h, &id), "Area 1");
+	assert!(ctx.egui_wants_keyboard_input(), "rename field has focus");
+	type_text(&mut h, "Asphalt paving");
+	key(&mut h, egui::Key::Enter);
+	assert_eq!(cat_name(&mut h, &id), "Asphalt paving", "Enter commits, replacing the selected old name");
+	assert!(!ctx.egui_wants_keyboard_input(), "rename field closed");
+	assert!(h.query_by_label("Asphalt paving").is_some(), "name shown as a label again");
+
+	// Tool shortcuts work again.
+	app(&mut h).debug_canvas().set_tool(Tool::Select);
+	pump(&mut h, 2);
+	type_text(&mut h, "l");
+	assert_eq!(app(&mut h).debug_canvas().tool, Tool::Length, "L shortcut after rename");
+
+	// Double-click the name, type, Escape: cancelled, old name kept.
+	app(&mut h).debug_canvas().set_tool(Tool::Select);
+	pump(&mut h, 2);
+	let name = h.get_by_label("Asphalt paving").rect().center();
+	h.event(Event::PointerMoved(name));
+	h.step();
+	double_click(&mut h, name);
+	pump(&mut h, 3);
+	assert!(ctx.egui_wants_keyboard_input(), "double-click opens rename");
+	type_text(&mut h, "Oops");
+	key(&mut h, egui::Key::Escape);
+	assert_eq!(cat_name(&mut h, &id), "Asphalt paving", "Escape cancels");
+	assert!(!ctx.egui_wants_keyboard_input(), "rename field closed after Escape");
+	assert!(h.query_by_label("Asphalt paving").is_some());
+	std::fs::remove_dir_all(dir).ok();
+}

@@ -122,9 +122,14 @@ pub struct ProjectLine {
 	pub per_doc: Vec<Option<SummaryLine>>,
 	pub items: usize,
 	pub total: f64,
-	/// Sum of the documents' order quantities (each with its own waste %).
+	/// What to order for the whole project: the documents' unrounded order quantities
+	/// (each with its own waste %) added up, then, for count items, rounded up once.
+	/// 10 sheets × 1 fixture at 5% orders 11, not 10 × 2.
 	pub order_qty: f64,
-	/// Sum of the documents' costs (waste included).
+	/// The project cost (waste included): each document's unrounded order × its unit cost,
+	/// plus the round-up to whole pieces priced at the highest unit cost among the
+	/// documents (conservative for a bid). With one unit cost everywhere that is exactly
+	/// `order_qty × unit cost`. None when no document prices the item.
 	pub cost: Option<f64>,
 	pub warning: Option<String>,
 }
@@ -132,12 +137,15 @@ pub struct ProjectLine {
 /// Items with the same name, kind and unit are added up across documents.
 pub fn project_summary(docs: &[&Document]) -> Vec<ProjectLine> {
 	let mut out: Vec<ProjectLine> = Vec::new();
+	// Per line: the highest unit cost seen, for pricing the round-up.
+	let mut top_cost: Vec<Option<f64>> = Vec::new();
 	for (k, doc) in docs.iter().enumerate() {
 		for l in list::summary(doc) {
 			let unit_key = crate::geometry::unit_key(&l.unit);
 			let at = out.iter().position(|p| p.name == l.name && p.kind == l.kind && (p.unit.is_empty() || l.unit.is_empty() || crate::geometry::unit_key(&p.unit) == unit_key));
 			let i = at.unwrap_or_else(|| {
 				out.push(ProjectLine { name: l.name.clone(), color: l.color.clone(), kind: l.kind, unit: String::new(), per_doc: vec![None; docs.len()], items: 0, total: 0.0, order_qty: 0.0, cost: None, warning: None });
+				top_cost.push(None);
 				out.len() - 1
 			});
 			let p = &mut out[i];
@@ -146,14 +154,26 @@ pub fn project_summary(docs: &[&Document]) -> Vec<ProjectLine> {
 			}
 			p.items += l.items;
 			p.total += l.total;
-			p.order_qty += l.order_qty;
-			if let Some(c) = l.cost {
-				*p.cost.get_or_insert(0.0) += c;
+			// The document's order before rounding: the project rounds once, below.
+			let raw = list::raw_order_qty(l.total, l.waste_pct);
+			p.order_qty += raw;
+			if let Some(u) = l.unit_cost {
+				*p.cost.get_or_insert(0.0) += u * raw;
+				top_cost[i] = Some(top_cost[i].map_or(u, |t: f64| t.max(u)));
 			}
 			if l.warning.is_some() {
 				p.warning = l.warning.clone();
 			}
 			p.per_doc[k] = Some(l);
+		}
+	}
+	for (p, top) in out.iter_mut().zip(top_cost) {
+		if p.kind == CategoryKind::Count {
+			let up = list::ceil_count(p.order_qty) - p.order_qty;
+			p.order_qty += up;
+			if let (Some(c), Some(u)) = (p.cost.as_mut(), top) {
+				*c += up * u;
+			}
 		}
 	}
 	out
@@ -169,8 +189,9 @@ pub fn project_csv(names: &[String], lines: &[ProjectLine]) -> String {
 	let mut out = head.iter().map(|s| cell(s)).collect::<Vec<_>>().join(",");
 	for l in lines {
 		let mut row = vec![l.name.clone(), format!("{:?}", l.kind), l.unit.clone()];
-		row.extend(l.per_doc.iter().map(|d| d.as_ref().map(|d| format!("{}", d.total)).unwrap_or_default()));
-		row.extend([format!("{}", l.total), format!("{}", l.order_qty), l.items.to_string(), l.cost.map(|c| format!("{c:.2}")).unwrap_or_default(), l.warning.clone().unwrap_or_default()]);
+		let q = |v: f64| format!("{}", list::export_qty(v, &l.unit));
+		row.extend(l.per_doc.iter().map(|d| d.as_ref().map(|d| q(d.total)).unwrap_or_default()));
+		row.extend([q(l.total), q(l.order_qty), l.items.to_string(), l.cost.map(|c| format!("{c:.2}")).unwrap_or_default(), l.warning.clone().unwrap_or_default()]);
 		out.push('\n');
 		out.push_str(&row.iter().map(|s| cell(s)).collect::<Vec<_>>().join(","));
 	}
@@ -229,5 +250,42 @@ mod tests {
 		let csv = project_csv(&["Arch".into(), "MEP".into()], &lines);
 		assert!(csv.starts_with("Item,Type,Unit,Arch,MEP,Total,Order qty,Count,Cost,Note"), "{csv}");
 		assert_eq!(door.order_qty, 4.0, "no waste: order qty = total");
+	}
+
+	#[test]
+	fn project_rounds_count_orders_up_once() {
+		// 10 sheets × 1 fixture, 5% waste, $40/ea → 10.5 → order 11, not 10 × ceil(1.05) = 20.
+		let sheet = |cost: f64| {
+			let mut d = TakeoffData::default();
+			let mut c = Category::new("c1", "Fixture", "#4CC2FF", CategoryKind::Count);
+			c.waste_pct = Some(5.0);
+			c.unit_cost = Some(cost);
+			d.categories.push(c);
+			d.marks.push(Mark { id: "m0".into(), category_id: Some("c1".into()), page: 1, x: 0.1, y: 0.1, w: 0.01, h: 0.01, source: Source::User, status: MarkStatus::Confirmed, tile: None, note: None, fields: None, meta: Default::default() });
+			Document::new(d, vec![(612.0, 792.0)], "")
+		};
+		let docs: Vec<Document> = (0..10).map(|_| sheet(40.0)).collect();
+		let refs: Vec<&Document> = docs.iter().collect();
+		let l = &project_summary(&refs)[0];
+		assert_eq!(l.per_doc[0].as_ref().unwrap().order_qty, 2.0, "one sheet alone orders whole pieces");
+		assert_eq!((l.total, l.order_qty), (10.0, 11.0));
+		assert!((l.cost.unwrap() - 440.0).abs() < 1e-9, "{:?}", l.cost);
+		let csv = project_csv(&(0..10).map(|i| format!("S{i}")).collect::<Vec<_>>(), &project_summary(&refs));
+		assert!(csv.lines().nth(1).unwrap().ends_with(",10,11,10,440.00,"), "{csv}");
+		// Different unit costs: each sheet's share at its own price, the round-up at the highest.
+		let (a, b) = (sheet(40.0), sheet(50.0));
+		let l = &project_summary(&[&a, &b])[0];
+		assert_eq!(l.order_qty, 3.0, "2.1 → 3");
+		assert!((l.cost.unwrap() - (1.05 * 40.0 + 1.05 * 50.0 + 0.9 * 50.0)).abs() < 1e-9, "{:?}", l.cost);
+	}
+
+	#[test]
+	fn project_csv_rounds_quantities() {
+		let line = |name: &str, kind, unit: &str, total: f64, order: f64| ProjectLine { name: name.into(), color: String::new(), kind, unit: unit.into(), per_doc: vec![None], items: 1, total, order_qty: order, cost: Some(order * 3.0), warning: None };
+		let lines = [line("Wall", CategoryKind::Length, "ft", 237.07040946740833, 260.77745041414917), line("Door", CategoryKind::Count, "ea", 60.0, 62.0)];
+		let csv = project_csv(&["Arch".into()], &lines);
+		let rows: Vec<&str> = csv.lines().collect();
+		assert_eq!(rows[1], "Wall,Length,ft,,237.07,260.78,1,782.33,", "{csv}");
+		assert_eq!(rows[2], "Door,Count,ea,,60,62,1,186.00,", "{csv}");
 	}
 }

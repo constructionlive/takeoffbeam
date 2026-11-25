@@ -25,7 +25,11 @@ enum BookEdit {
 #[derive(Default)]
 pub struct RightPanel {
 	pub tab: usize,
+	/// Item being renamed: (category id, edit buffer). The stored name changes only on commit.
 	renaming: Option<(String, String)>,
+	/// Focus and select-all the rename field on its first frame only, so a
+	/// click elsewhere (or Tab) can end it.
+	rename_focus: bool,
 	/// Search text in the Cost field's price book picker.
 	book_query: String,
 	pub spaces: crate::spaces::SpacesPanel,
@@ -199,10 +203,13 @@ impl RightPanel {
 
 	fn scale_card(&mut self, ui: &mut egui::Ui, doc: &mut OpenDoc, canvas: &mut Canvas, p: &Palette) {
 		let page = doc.page;
-		let (w_pt, _) = doc.page_size(page);
-		let (scale, viewports, display) = {
+		let (w_pt, h_pt) = doc.page_size(page);
+		let (scale, viewports, display, metric_first) = {
 			let d = doc.doc.lock();
-			(d.data.scale_for(page).cloned(), d.data.viewports.iter().filter(|v| v.page == page).count(), d.data.display.clone())
+			// Metric drawings list metric presets first, so 1:100 is a few rows down, not forty.
+			// No scales anywhere yet: imperial (there is no project or settings unit preference).
+			let metric_first = units::prefers_metric(&d.data);
+			(d.data.scale_for(page).cloned(), d.data.viewports.iter().filter(|v| v.page == page).count(), d.data.display.clone(), metric_first)
 		};
 		widgets::card(ui, p, |ui| {
 			ui.horizontal(|ui| {
@@ -215,7 +222,7 @@ impl RightPanel {
 				});
 			});
 			let text = match &scale {
-				Some(s) => describe_scale(s, w_pt),
+				Some(s) => describe_scale(s, w_pt, h_pt),
 				None => "Not set — lengths and areas show “no scale”".into(),
 			};
 			ui.label(RichText::new(text).color(if scale.is_some() { p.text } else { p.warning }).size(12.5));
@@ -224,7 +231,7 @@ impl RightPanel {
 			}
 			ui.horizontal(|ui| {
 				egui::ComboBox::from_id_salt("preset").selected_text("Preset scale").width(150.0).show_ui(ui, |ui| {
-					for (title, list) in [("Architectural", &units::ARCHITECTURAL[..]), ("Engineering", &units::ENGINEERING[..]), ("Metric", &units::METRIC[..])] {
+					for (title, list) in units::preset_groups(metric_first) {
 						ui.label(RichText::new(title).font(theme::semibold(11.0)).color(p.muted));
 						for preset in list {
 							if ui.selectable_label(false, preset.label).clicked() {
@@ -271,6 +278,8 @@ impl RightPanel {
 
 	fn items(&mut self, ui: &mut egui::Ui, doc: &mut OpenDoc, canvas: &mut Canvas, settings: &mut Settings, book: &mut PriceBookStore, p: &Palette) {
 		let lines = crate::spaces::summary_for(&doc.doc.lock(), self.spaces.filter.as_deref());
+		// Filtered to a space: count orders are that space's unrounded share of the drawing's order.
+		let share = self.spaces.filter.is_some();
 		let display = doc.doc.lock().data.display.clone();
 		ui.horizontal(|ui| {
 			widgets::section_label(ui, p, "Takeoff items");
@@ -291,6 +300,7 @@ impl RightPanel {
 							canvas.active_category = Some(id.clone());
 							canvas.set_tool(match kind { CategoryKind::Count => Tool::Count, CategoryKind::Length => Tool::Length, CategoryKind::Area => if matches!(canvas.tool, Tool::Fill | Tool::RectArea | Tool::Volume) { canvas.tool } else { Tool::Area } });
 							self.renaming = Some((id, name));
+							self.rename_focus = true;
 							ui.close();
 						}
 					}
@@ -353,9 +363,25 @@ impl RightPanel {
 					ui.label(RichText::new(widgets::kind_icon(cat.kind())).font(theme::icon_font(13.0)).color(p.text2));
 					if let Some((rid, buf)) = &mut self.renaming {
 						if *rid == cid {
-							let r = ui.add(egui::TextEdit::singleline(buf).desired_width(120.0));
-							r.request_focus();
-							if r.lost_focus() {
+							let mut out = egui::TextEdit::singleline(buf).desired_width(120.0).show(ui);
+							let r = out.response.clone();
+							let first = std::mem::take(&mut self.rename_focus);
+							if first {
+								// Select the old name so typing replaces it.
+								r.request_focus();
+								out.state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all(&out.galley)));
+								out.state.store(ui.ctx(), r.id);
+							}
+							let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+							let clicked_away = !first && ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|o| !r.rect.contains(o)));
+							if cancel {
+								// The stored name was never touched: dropping the buffer restores it.
+								self.renaming = None;
+								r.surrender_focus();
+							} else if r.lost_focus() || clicked_away || (!first && !r.has_focus()) {
+								if r.has_focus() {
+									r.surrender_focus();
+								}
 								let (id, name) = self.renaming.take().unwrap();
 								if !name.trim().is_empty() {
 									doc.doc.lock().edit("Rename item", |d| {
@@ -372,6 +398,7 @@ impl RightPanel {
 						let l = ui.add(egui::Label::new(RichText::new(&cat.name).font(theme::semibold(12.5))).truncate().sense(egui::Sense::click()));
 						if l.double_clicked() {
 							self.renaming = Some((cid.clone(), cat.name.clone()));
+							self.rename_focus = true;
 						} else if l.clicked() {
 							name_clicked = true;
 						}
@@ -434,7 +461,7 @@ impl RightPanel {
 								});
 								r.on_hover_text("Extra to order for offcuts, breakage and laps. The cost is priced on the order quantity.");
 								if line.waste_pct.is_some_and(|w| w > 0.0) && !line.unit.is_empty() {
-									let order = group_thousands(&format_quantity(line.order_qty, &line.unit, &display));
+									let order = order_text(line.order_qty, &line.unit, &display, share);
 									ui.label(RichText::new(format!("order {order}")).size(11.5).color(p.text2));
 								}
 							});
@@ -477,6 +504,7 @@ impl RightPanel {
 							ui.separator();
 							if ui.button(format!("{}  Rename", i::PENCIL)).clicked() {
 								self.renaming = Some((cid.clone(), cat.name.clone()));
+								self.rename_focus = true;
 								ui.close();
 							}
 							if ui.button(format!("{}  Save to Tool Chest", i::BOOKMARK)).clicked() {
@@ -523,7 +551,7 @@ impl RightPanel {
 					ui.add_space(22.0);
 					ui.label(RichText::new(group_thousands(&line.total_text)).font(theme::bold(15.0)).color(p.text));
 					if line.kind != CategoryKind::Count {
-						ui.label(RichText::new(format!("· {} shapes", line.items)).size(11.5).color(p.text2));
+						ui.label(RichText::new(format!("· {} {}", line.items, if line.items == 1 { "shape" } else { "shapes" })).size(11.5).color(p.text2));
 					}
 					if let Some(v) = line.volume {
 						ui.label(RichText::new(format!("· {}", format_quantity(v, &format!("{}³", line.unit.trim_end_matches('²')), &Default::default()))).size(11.5).color(p.text2));
@@ -537,9 +565,12 @@ impl RightPanel {
 				if let Some(w) = line.waste_pct.filter(|w| *w > 0.0 && !line.unit.is_empty()) {
 					ui.horizontal(|ui| {
 						ui.add_space(22.0);
-						let order = group_thousands(&format_quantity(line.order_qty, &line.unit, &display));
-						ui.label(RichText::new(format!("+{}% waste → {order}", pct_text(w))).size(11.5).color(p.text2))
-							.on_hover_text("Order quantity: the measured total plus the waste allowance (the cost is priced on it)");
+						let order = order_text(line.order_qty, &line.unit, &display, share);
+						ui.label(RichText::new(format!("+{}% waste → {order}", pct_text(w))).size(11.5).color(p.text2)).on_hover_text(if share && line.unit == "ea" {
+							"This space's share of the order quantity (the cost is priced on it). The drawing's order is rounded up to whole units once, for the whole drawing."
+						} else {
+							"Order quantity: the measured total plus the waste allowance (the cost is priced on it)"
+						});
 					});
 				}
 				if line.pending > 0 || line.warning.is_some() {
@@ -1050,13 +1081,30 @@ pub fn style_editor(ui: &mut egui::Ui, p: &Palette, style: &mut AnnotationStyle,
 	changed
 }
 
-pub fn describe_scale(s: &PageScale, page_w_pt: f64) -> String {
+/// An item's order quantity. Unfiltered, counts are whole units ("62 ea"). A
+/// space's share of a count is not rounded (1.1 ea at $1,850 costs $2,035), so
+/// it shows up to two decimals and says it is a share: "1.1 ea share".
+pub fn order_text(qty: f64, unit: &str, display: &DisplaySettings, share: bool) -> String {
+	if share && unit == "ea" {
+		let n = format!("{qty:.2}");
+		let n = n.trim_end_matches('0').trim_end_matches('.');
+		return format!("{} ea share", group_thousands(n));
+	}
+	group_thousands(&format_quantity(qty, unit, display))
+}
+
+/// The scale as a label ("1/4\" = 1'-0\"" or a calibrated ratio). Page
+/// coordinates are fractions of width (x) and height (y), so the calibration
+/// line's paper length needs both: a vertical line on a landscape sheet is
+/// not measured against the page width.
+pub fn describe_scale(s: &PageScale, page_w_pt: f64, page_h_pt: f64) -> String {
 	// Express as paper inches → real units, and match a preset if it is one.
-	let ref_frac = ((s.p2.x - s.p1.x).powi(2) + (s.p2.y - s.p1.y).powi(2)).sqrt();
-	if ref_frac <= 0.0 {
+	let dx = (s.p2.x - s.p1.x) * page_w_pt;
+	let dy = (s.p2.y - s.p1.y) * page_h_pt;
+	let paper_in = (dx * dx + dy * dy).sqrt() / 72.0;
+	if !paper_in.is_finite() || paper_in <= 0.0 || !s.distance.is_finite() || s.distance <= 0.0 {
 		return "Invalid scale".into();
 	}
-	let paper_in = ref_frac * page_w_pt / 72.0;
 	let real_per_in = s.distance / paper_in;
 	for preset in ScalePreset::all() {
 		if preset.unit == s.unit && ((preset.real / preset.paper_in) - real_per_in).abs() / real_per_in < 0.002 {

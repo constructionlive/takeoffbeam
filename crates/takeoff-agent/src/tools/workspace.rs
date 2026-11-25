@@ -27,6 +27,15 @@ fn workspace(ctx: &ToolCtx) -> Result<&Path, String> {
 
 // ── bash ───────────────────────────────────────────────────────────────────
 
+/// The environment of every shell the agent gets: our own `bash` tool and
+/// the subscription CLIs' shells alike (see `channel::cli_command`), so the
+/// system prompt's promise holds whichever runs. Paths are absolute, so they
+/// still resolve from the workspace folder.
+pub fn shell_env(workspace: &Path, pdf: &Path, page: u32) -> [(&'static str, std::ffi::OsString); 3] {
+	let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).into_os_string();
+	[("TAKEOFF_WORKSPACE", abs(workspace)), ("TAKEOFF_PDF", abs(pdf)), ("TAKEOFF_PAGE", page.to_string().into())]
+}
+
 #[derive(Deserialize)]
 pub struct BashArgs {
 	pub command: String,
@@ -71,9 +80,7 @@ pub fn bash(ctx: &mut ToolCtx, a: BashArgs) -> Result<ToolOutput, String> {
 	let timeout = Duration::from_secs(a.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, MAX_TIMEOUT_SECS));
 	let mut cmd = shell(&a.command);
 	cmd.current_dir(&dir)
-		.env("TAKEOFF_WORKSPACE", &dir)
-		.env("TAKEOFF_PDF", ctx.drawing.path())
-		.env("TAKEOFF_PAGE", ctx.current_page.to_string())
+		.envs(shell_env(&dir, ctx.drawing.path(), ctx.current_page))
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped());

@@ -791,7 +791,7 @@ fn run_turn(shared: &Arc<Shared>, addr: SocketAddr, session: &Arc<Mutex<ChatSess
 			(Channel::Codex | Channel::OpenCode, false) => format!("<takeoff_desk_instructions>\n{system}\n</takeoff_desk_instructions>\n\n{preamble}{ctx_line}\n\n{user_text}"),
 			_ => format!("{preamble}{ctx_line}\n\n{user_text}"),
 		};
-		let out = run_cli(&turn, &bridge, &system, resume.as_deref(), &prompt, session, &pending, tx, cancel);
+		let out = run_cli(&turn, &bridge, &shared.pdf, &system, resume.as_deref(), &prompt, session, &pending, tx, cancel);
 		steps += out.steps;
 		if attempt == 0 && resume.is_some() && out.failed && !out.produced && !cancel.load(Ordering::Relaxed) {
 			// The CLI lost the old conversation (cleared, other machine…): start
@@ -823,9 +823,14 @@ fn toml_str(s: &str) -> String {
 	Value::String(s.to_string()).to_string()
 }
 
-fn cli_command(turn: &ChannelTurn, bridge: &Bridge, system: &str, resume: Option<&str>) -> Command {
+/// `pdf`: the drawing this chat belongs to (TAKEOFF_PDF in the CLI's shell).
+fn cli_command(turn: &ChannelTurn, bridge: &Bridge, pdf: &Path, system: &str, resume: Option<&str>) -> Command {
 	let mut c = command(&turn.exe);
 	c.current_dir(turn.cwd());
+	if let Some(w) = &turn.workspace {
+		// The CLI's own shell gets what our bash tool gets, as the system prompt promises.
+		c.envs(tools::workspace::shell_env(w, pdf, turn.current_page));
+	}
 	match turn.channel {
 		Channel::OpenCode => {
 			// OpenCode as it ships (its free tier refuses changed agents or tool
@@ -930,6 +935,7 @@ struct CliOutcome {
 fn run_cli(
 	turn: &ChannelTurn,
 	bridge: &Bridge,
+	pdf: &Path,
 	system: &str,
 	resume: Option<&str>,
 	prompt: &str,
@@ -939,7 +945,7 @@ fn run_cli(
 	cancel: &Arc<AtomicBool>,
 ) -> CliOutcome {
 	let mut out = CliOutcome::default();
-	let mut cmd = cli_command(turn, bridge, system, resume);
+	let mut cmd = cli_command(turn, bridge, pdf, system, resume);
 	let mut child = match cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
 		Ok(c) => c,
 		Err(e) => {
@@ -1054,6 +1060,66 @@ mod tests {
 
 	fn feed(p: &mut dyn Parser, lines: &[&str]) -> Vec<Ev> {
 		lines.iter().flat_map(|l| p.line(l)).collect()
+	}
+
+	fn env_of(c: &Command, key: &str) -> Option<std::ffi::OsString> {
+		c.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v.map(|v| v.to_os_string()))
+	}
+
+	fn bench_turn(channel: Channel, workspace: Option<PathBuf>) -> ChannelTurn {
+		ChannelTurn {
+			channel,
+			exe: PathBuf::from("/usr/bin/true"),
+			model: String::new(),
+			workdir: std::env::temp_dir().join("takeoff-test-workdir"),
+			workspace,
+			others: vec![],
+			attachments: vec![],
+			images: vec![],
+			sweeps: None,
+			current_page: 3,
+			visible_region: None,
+			selected_ids: vec![],
+		}
+	}
+
+	/// Every CLI's shell gets the variables the system prompt promises, with
+	/// the open drawing's absolute path, and runs in the workspace.
+	#[test]
+	fn cli_shell_env_matches_the_prompt() {
+		let bridge = Bridge { exe: PathBuf::from("/x/takeoff-desk"), addr: "127.0.0.1:1".into(), token: "t".into() };
+		let ws = std::env::temp_dir().join("takeoff-test-ws");
+		let pdf = std::env::temp_dir().join("plans").join("E-101.pdf");
+		for ch in [Channel::ClaudeCode, Channel::Codex, Channel::OpenCode] {
+			let turn = bench_turn(ch, Some(ws.clone()));
+			let c = cli_command(&turn, &bridge, &pdf, "sys", None);
+			assert_eq!(env_of(&c, "TAKEOFF_PDF"), Some(pdf.clone().into_os_string()), "{ch:?}");
+			assert_eq!(env_of(&c, "TAKEOFF_WORKSPACE"), Some(ws.clone().into_os_string()), "{ch:?}");
+			assert_eq!(env_of(&c, "TAKEOFF_PAGE"), Some("3".into()), "{ch:?}");
+			assert_eq!(c.get_current_dir(), Some(ws.as_path()), "{ch:?} runs in the workspace");
+			let system = system_prompt("E-101.pdf", 4, true, turn.workspace.as_deref());
+			assert!(system.contains("$TAKEOFF_PDF"));
+		}
+		// The same helper feeds our own bash tool: a relative path comes out absolute.
+		let env = tools::workspace::shell_env(Path::new("ws"), Path::new("d/a.pdf"), 1);
+		assert!(env.iter().take(2).all(|(_, v)| Path::new(v).is_absolute()));
+		assert_eq!(env.map(|(k, _)| k), ["TAKEOFF_WORKSPACE", "TAKEOFF_PDF", "TAKEOFF_PAGE"]);
+	}
+
+	/// No workspace: no shell promised, none of its variables, and the CLI
+	/// runs in the app's empty folder.
+	#[test]
+	fn cli_without_workspace() {
+		let bridge = Bridge { exe: PathBuf::from("/x/takeoff-desk"), addr: "127.0.0.1:1".into(), token: "t".into() };
+		let pdf = std::env::temp_dir().join("E-101.pdf");
+		for ch in [Channel::ClaudeCode, Channel::Codex] {
+			let turn = bench_turn(ch, None);
+			let c = cli_command(&turn, &bridge, &pdf, "sys", None);
+			assert_eq!(env_of(&c, "TAKEOFF_PDF"), None, "{ch:?}");
+			assert_eq!(c.get_current_dir(), Some(turn.workdir.as_path()));
+		}
+		assert!(!system_prompt("E-101.pdf", 1, true, None).contains("TAKEOFF_PDF"));
+		assert!(channel_note(Channel::ClaudeCode, false, false).contains("no shell"));
 	}
 
 	#[test]

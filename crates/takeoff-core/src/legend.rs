@@ -47,7 +47,8 @@ fn quantity_text(line: &crate::list::SummaryLine, disp: &DisplaySettings) -> Str
 	match line.waste_pct.filter(|w| *w > 0.0) {
 		Some(w) if !line.unit.is_empty() => {
 			let q = if line.unit == "ea" {
-				// Counts format without decimals; 3.3 ea mustn't read as 3.
+				// Whole pieces for the drawing; a page's share keeps its decimals (2.2 ea
+				// mustn't read as 2).
 				format!("{} ea", (line.order_qty * 100.0).round() / 100.0)
 			} else {
 				format_quantity(line.order_qty, &line.unit, disp)
@@ -73,7 +74,9 @@ pub fn rows(doc: &Document, l: &Legend) -> Vec<LegendRow> {
 	let page = scope_page(l);
 	let in_scope = |p: u32| page.is_none_or(|w| w == p);
 	let mut out = Vec::new();
-	for line in summary_where(doc, |_, p| in_scope(p)) {
+	// The whole drawing orders whole pieces; one page shows its share of that order.
+	let lines = if page.is_none() { crate::list::summary(doc) } else { summary_where(doc, |_, p| in_scope(p)) };
+	for line in lines {
 		if line.items == 0 {
 			continue;
 		}
@@ -316,7 +319,9 @@ mod tests {
 		let r = rows(&doc, &l);
 		assert_eq!(r[1].quantity, "55.00 ft (+10% waste)");
 		assert!((r[1].cost.unwrap() - 110.0).abs() < 1e-9, "55 ft × $2");
-		assert_eq!(r[0].quantity, "2.2 ea (+10% waste)");
+		assert_eq!(r[0].quantity, "2.2 ea (+10% waste)", "one page: its share of the order");
+		let whole = Legend { scope: LegendScope::Document, ..l.clone() };
+		assert_eq!(rows(&doc, &whole)[0].quantity, "4 ea (+10% waste)", "the drawing (3 on two pages) orders whole pieces: 3.3 → 4");
 		doc.data.categories[1].waste_pct = Some(0.0);
 		assert_eq!(rows(&doc, &l)[1].quantity, "50.00 ft", "0% shows the plain total");
 	}

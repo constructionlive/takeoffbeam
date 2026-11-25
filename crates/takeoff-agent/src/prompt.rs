@@ -5,7 +5,7 @@
 pub fn system_prompt(file: &str, pages: u32, vision: bool, workspace: Option<&std::path::Path>) -> String {
 	let reach = match workspace {
 		Some(w) => format!(
-			"You also have a workspace folder, {}, where the bash tool runs commands (python, node, curl… whatever is installed) and keeps files between turns; TAKEOFF_PDF holds the drawing's path. Work inside the workspace: do not change files outside it, and never modify the drawing PDF itself.",
+			"You also have a workspace folder, {}, where your shell runs commands (python, node, curl… whatever is installed) and keeps files between turns. Its environment gives $TAKEOFF_PDF (the drawing's full path), $TAKEOFF_WORKSPACE (this folder) and $TAKEOFF_PAGE (the page the estimator is on). The drawing is at $TAKEOFF_PDF: never search the disk for it or for anything else. Use what is already installed and do not install packages unless the estimator asks; the drawing tools already read the PDF's text, line work and layers, so reach for them before a script. Work inside the workspace: do not change files outside it, and never modify the drawing PDF itself.",
 			w.display()
 		),
 		None => "You have no file system, shell or internet beyond the open drawings.".to_string(),
@@ -104,3 +104,22 @@ Write for a construction estimator: short, plain, specific. Quantities with unit
 }
 
 pub const SUMMARY_PROMPT: &str = "Summarise the conversation so far for the Drawing Bench agent that will continue it with no other memory. Keep: what the estimator asked for and any scope decisions; scales set and how they were verified (page, dimension, error %); takeoff items (categories) created and their counts/quantities per page; what is still pending review or unsure; open questions; what was about to happen next. Drop tool chatter. Plain text, under 400 words.";
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn shell_promise_only_with_a_workspace() {
+		let ws = std::path::Path::new("/tmp/ws");
+		let with = system_prompt("a.pdf", 1, true, Some(ws));
+		for v in ["$TAKEOFF_PDF", "$TAKEOFF_WORKSPACE", "$TAKEOFF_PAGE"] {
+			assert!(with.contains(v), "{v} promised");
+		}
+		assert!(with.contains("never search the disk"));
+		assert!(with.contains("do not install packages"));
+		let without = system_prompt("a.pdf", 1, true, None);
+		assert!(!without.contains("TAKEOFF_"), "no shell, no env vars promised");
+		assert!(without.contains("no file system, shell"));
+	}
+}
