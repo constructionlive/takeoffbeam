@@ -7,10 +7,13 @@ impl TakeoffApp {
 	pub(super) fn panels(&mut self, ui: &mut egui::Ui, p: &Palette) {
 		let ctx = ui.ctx().clone();
 		let active = self.active;
+		// Side panels share the window with the drawing: cap them relative to its width so a
+		// narrow window never pushes the right panel off screen.
+		let (left_range, right_range) = side_panel_ranges(ui.available_width());
 		if self.settings.left_panel {
 			let mut action = None;
 			let mut set_action = None;
-			egui::Panel::left("left").resizable(true).default_size(236.0).size_range(170.0..=420.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).stroke(Stroke::new(1.0, p.border))).show(ui, |ui| {
+			egui::Panel::left("left").resizable(true).default_size(236.0f32.clamp(*left_range.start(), *left_range.end())).size_range(left_range).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).stroke(Stroke::new(1.0, p.border))).show(ui, |ui| {
 				ui.set_min_height(ui.available_height());
 				ui.set_max_width(ui.available_width());
 				self.left.set_tab = self.set.is_some();
@@ -38,7 +41,7 @@ impl TakeoffApp {
 		}
 		let mut map_action = None;
 		if self.settings.right_panel {
-			egui::Panel::right("right").resizable(true).default_size(340.0).size_range(260.0..=620.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 6)).stroke(Stroke::new(1.0, p.border))).show(ui, |outer| {
+			egui::Panel::right("right").resizable(true).default_size(340.0f32.clamp(*right_range.start(), *right_range.end())).size_range(right_range).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 6)).stroke(Stroke::new(1.0, p.border))).show(ui, |outer| {
 				// Lay the contents out in a child that can't grow the panel: if anything
 				// in it is too wide, egui would otherwise widen the panel past the window
 				// and the canvas would paint over its left edge. Overflow just clips.
@@ -308,4 +311,12 @@ impl TakeoffApp {
 			self.docs[idx].zoom_to(page, region);
 		}
 	}
+}
+
+/// Width ranges for the left (Pages) and right panels in a window `w` wide: their usual
+/// ranges, capped to about a quarter and two fifths of the window so the drawing keeps room.
+pub(crate) fn side_panel_ranges(w: f32) -> (std::ops::RangeInclusive<f32>, std::ops::RangeInclusive<f32>) {
+	let left_max = (w * 0.26).clamp(150.0, 420.0);
+	let right_max = (w * 0.40).clamp(240.0, 620.0);
+	(170.0f32.min(left_max)..=left_max, 260.0f32.min(right_max)..=right_max)
 }

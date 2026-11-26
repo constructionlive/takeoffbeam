@@ -20,51 +20,97 @@ impl TakeoffApp {
 				ui.add_space(8.0);
 				self.menus(ui, p);
 				ui.add_space(8.0);
-				// Document tabs.
+				// Document tabs: a strip that gets only the width left between the menus and the
+				// right-hand buttons, and scrolls sideways (wheel or trackpad) when tabs don't fit.
+				let feedback = RichText::new(format!("{}  Feedback", i::MESSAGE_SQUARE_TEXT)).size(12.5).color(p.text2);
+				let update = RichText::new(format!("{}  Update", i::DOWNLOAD)).size(12.5).color(p.accent);
+				let show_update = self.updater.available(&self.settings.skipped_update).is_some() && self.updater.dismissed;
+				let plus = RichText::new(i::PLUS).font(theme::icon_font(14.0)).color(p.text2);
+				// Room for the + and the right-hand buttons: their measured width from the last
+				// frame (an estimate on the first).
+				let right_id = egui::Id::new("top_bar_right_w");
+				let gap = ui.spacing().item_spacing.x;
+				let estimate = || {
+					let pad = ui.spacing().button_padding.x * 2.0 + gap;
+					text_width(ui, plus.clone()) + text_width(ui, feedback.clone()) + pad * 2.0 + if show_update { text_width(ui, update.clone()) + pad } else { 0.0 }
+				};
+				let reserve = ctx.data(|m| m.get_temp::<(bool, f32)>(right_id)).filter(|(u, _)| *u == show_update).map(|(_, w)| w).unwrap_or_else(estimate) + gap;
+				let strip_w = (ui.available_width() - reserve).max(80.0);
+				// A narrow strip gets shorter labels so at least the active tab (and its ×) fits whole.
+				let chars = (((strip_w - 64.0) / 7.0) as usize).clamp(12, TAB_LABEL_CHARS);
+				let labels = tab_labels(&self.docs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), chars);
+				// Bring the active tab into view when it changes (a click, a newly opened drawing).
+				let seen_id = egui::Id::new("doc_tabs_seen");
+				let key = (self.active, self.docs.len());
+				let reveal = ctx.data(|m| m.get_temp::<(usize, usize)>(seen_id)) != Some(key);
 				let mut close = None;
-				for (idx, d) in self.docs.iter().enumerate() {
-					let active = idx == self.active;
-					let dirty = d.is_dirty();
-					let frame = egui::Frame::new()
-						.fill(if active { p.app_bg } else { Color32::TRANSPARENT })
-						.stroke(if active { Stroke::new(1.0, p.border) } else { Stroke::NONE })
-						.corner_radius(4)
-						.inner_margin(egui::Margin::symmetric(8, 3));
-					frame.show(ui, |ui| {
-						ui.horizontal(|ui| {
-							ui.spacing_mut().item_spacing.x = 6.0;
-							ui.label(RichText::new(i::FILE_TEXT).font(theme::icon_font(12.0)).color(if active { p.accent } else { p.muted }));
-							let name = if d.name.chars().count() > 34 { format!("{}…", d.name.chars().take(33).collect::<String>()) } else { d.name.clone() };
-							let r = ui.add(egui::Label::new(RichText::new(name).size(12.5).color(if active { p.text } else { p.text2 })).sense(egui::Sense::click()));
-							if r.clicked() {
-								self.active = idx;
-							}
-							r.on_hover_text(d.path.display().to_string());
-							if dirty {
-								ui.label(RichText::new("●").size(9.0).color(p.accent));
-							}
-							if ui.add(egui::Button::new(RichText::new(i::X).font(theme::icon_font(11.0)).color(p.muted)).frame(false)).clicked() {
-								close = Some(idx);
-							}
+				let mut activate = None;
+				ui.scope(|ui| {
+					ui.style_mut().always_scroll_the_only_direction = true;
+					egui::ScrollArea::horizontal()
+						.id_salt("doc_tabs")
+						.max_width(strip_w)
+						.auto_shrink([true, true])
+						.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+						.show(ui, |ui| {
+							ui.horizontal(|ui| {
+								for (idx, d) in self.docs.iter().enumerate() {
+									let active = idx == self.active;
+									let frame = egui::Frame::new()
+										.fill(if active { p.app_bg } else { Color32::TRANSPARENT })
+										.stroke(if active { Stroke::new(1.0, p.border) } else { Stroke::NONE })
+										.corner_radius(4)
+										.inner_margin(egui::Margin::symmetric(7, 3));
+									let tab = frame.show(ui, |ui| {
+										ui.horizontal(|ui| {
+											ui.spacing_mut().item_spacing.x = 5.0;
+											ui.label(RichText::new(i::FILE_TEXT).font(theme::icon_font(12.0)).color(if active { p.accent } else { p.muted }));
+											let r = ui.add(egui::Label::new(RichText::new(&labels[idx]).size(12.5).color(if active { p.text } else { p.text2 })).selectable(false).sense(egui::Sense::click()));
+											if r.clicked() {
+												activate = Some(idx);
+											}
+											r.on_hover_text(format!("{}\n{}", d.name, d.path.display()));
+											if d.is_dirty() {
+												ui.label(RichText::new("●").size(9.0).color(p.accent));
+											}
+											if ui.add(egui::Button::new(RichText::new(i::X).font(theme::icon_font(11.0)).color(p.muted)).frame(false)).on_hover_text(format!("Close {}", d.name)).clicked() {
+												close = Some(idx);
+											}
+										});
+									});
+									if active && reveal {
+										tab.response.scroll_to_me(None);
+									}
+								}
+							});
 						});
-					});
+				});
+				if reveal {
+					ctx.data_mut(|m| m.insert_temp(seen_id, key));
+				}
+				if let Some(a) = activate {
+					self.active = a;
 				}
 				if let Some(c) = close {
 					self.active = c;
 					self.close_active();
 				}
-				if ui.add(egui::Button::new(RichText::new(i::PLUS).font(theme::icon_font(14.0)).color(p.text2)).frame(false)).on_hover_text("Open drawing (⌘O)").clicked() {
+				let plus_r = ui.add(egui::Button::new(plus).frame(false)).on_hover_text("Open drawing (⌘O)");
+				if plus_r.clicked() {
 					self.open_dialog(&ctx);
 				}
+				let plus_w = plus_r.rect.width();
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					if ui.add(egui::Button::new(RichText::new(format!("{}  Feedback", i::MESSAGE_SQUARE_TEXT)).size(12.5).color(p.text2)).frame(false)).on_hover_text("Email the Takeoff Desk team (rahul@construction.live)").clicked() {
+					if ui.add(egui::Button::new(feedback).frame(false)).on_hover_text("Email the Takeoff Desk team (rahul@construction.live)").clicked() {
 						self.send_feedback();
 					}
-					if self.updater.available(&self.settings.skipped_update).is_some() && self.updater.dismissed {
-						if ui.add(egui::Button::new(RichText::new(format!("{}  Update", i::DOWNLOAD)).size(12.5).color(p.accent)).frame(false)).on_hover_text("A new version is available").clicked() {
+					if show_update {
+						if ui.add(egui::Button::new(update).frame(false)).on_hover_text("A new version is available").clicked() {
 							self.updater.dismissed = false;
 						}
 					}
+					let w = plus_w + gap + ui.min_rect().width();
+					ctx.data_mut(|m| m.insert_temp(right_id, (show_update, w)));
 				});
 			});
 		});
@@ -87,20 +133,74 @@ impl TakeoffApp {
 					}
 				}
 				separator(ui, p);
-				for t in [Tool::Select, Tool::Pan] {
-					self.tool_button(ui, p, t);
+				// The tools take the width left after the toggles and the right-hand group
+				// (Page/Graph + AI, measured last frame); what doesn't fit goes in a "More tools" menu.
+				let links_on = self.docs.get(self.active).is_some_and(|d| d.map.is_some());
+				let toggles_w = SEP_W + ICON_W * if links_on { 3.0 } else { 2.0 };
+				let right_id = egui::Id::new("tools_right_w");
+				let right_w = ctx.data(|m| m.get_temp::<f32>(right_id)).unwrap_or(260.0);
+				let items = tool_row_items();
+				let widths: Vec<f32> = items
+					.iter()
+					.map(|it| match it {
+						ToolItem::Sep => SEP_W,
+						ToolItem::Group(g) => text_width(ui, RichText::new(*g).size(10.5)) + ui.spacing().item_spacing.x,
+						ToolItem::Tool(_) => ICON_W,
+					})
+					.collect();
+				let budget = ui.available_width() - toggles_w - right_w - 8.0;
+				let shown = if widths.iter().sum::<f32>() <= budget {
+					items.len()
+				} else {
+					let mut used = ICON_W + SEP_W;
+					let mut n = 0;
+					while n < items.len() && used + widths[n] <= budget {
+						used += widths[n];
+						n += 1;
+					}
+					// Don't end on a separator or a group name with no tools after it.
+					while n > 0 && !matches!(items[n - 1], ToolItem::Tool(_)) {
+						n -= 1;
+					}
+					n
+				};
+				for it in &items[..shown] {
+					match it {
+						ToolItem::Sep => separator(ui, p),
+						ToolItem::Group(g) => group_label(ui, p, g),
+						ToolItem::Tool(t) => self.tool_button(ui, p, *t),
+					}
 				}
-				separator(ui, p);
-				group_label(ui, p, "Measure");
-				for t in Tool::MEASURE {
-					self.tool_button(ui, p, t);
+				if shown < items.len() {
+					let hidden = &items[shown..];
+					let current = self.canvas.tool;
+					let holds_current = hidden.iter().any(|it| matches!(it, ToolItem::Tool(t) if *t == current));
+					let r = widgets::icon_button(ui, p, i::CHEVRON_RIGHT, "More tools", holds_current);
+					let mut picked = None;
+					egui::Popup::menu(&r).width(220.0).show(|ui| {
+						for it in hidden {
+							match it {
+								ToolItem::Sep => {}
+								ToolItem::Group(g) => {
+									ui.add_space(2.0);
+									ui.label(RichText::new(*g).size(10.5).color(p.muted));
+								}
+								ToolItem::Tool(t) => {
+									let key = t.shortcut().map(|k| format!("   ({k})")).unwrap_or_default();
+									let text = RichText::new(format!("{}  {}{key}", t.icon(), t.label())).color(if *t == current { p.accent } else { p.text });
+									if ui.add(egui::Button::selectable(*t == current, text)).on_hover_text(t.hint()).clicked() {
+										picked = Some(*t);
+										ui.close();
+									}
+								}
+							}
+						}
+					});
+					if let Some(t) = picked {
+						self.pick_tool(t);
+					}
+					separator(ui, p);
 				}
-				separator(ui, p);
-				group_label(ui, p, "Markup");
-				for t in Tool::MARKUP {
-					self.tool_button(ui, p, t);
-				}
-				separator(ui, p);
 				let snap = self.settings.snap;
 				if widgets::icon_button(ui, p, i::MAGNET, if snap { "Snap to drawing lines: on (S) · hold Alt to bypass" } else { "Snap to drawing lines: off (S)" }, snap).clicked() {
 					self.settings.snap = !snap;
@@ -112,7 +212,7 @@ impl TakeoffApp {
 					self.settings.show_badges = !badges;
 					self.settings.save();
 				}
-				if self.docs.get(self.active).is_some_and(|d| d.map.is_some()) {
+				if links_on {
 					let links = self.settings.map_links;
 					if widgets::icon_button(ui, p, i::EXTERNAL_LINK, if links { "Map links on the sheet: on · click a callout to go to what it names" } else { "Map links on the sheet: off" }, links).clicked() {
 						self.settings.map_links = !links;
@@ -133,6 +233,8 @@ impl TakeoffApp {
 					if let Some(m) = mode {
 						self.view_switch(ui, p, m);
 					}
+					let w = ui.min_rect().width();
+					ctx.data_mut(|m| m.insert_temp(right_id, w));
 				});
 			});
 		});
@@ -193,13 +295,17 @@ impl TakeoffApp {
 			None => t.label().to_string(),
 		};
 		if widgets::icon_button(ui, p, t.icon(), &tip, self.canvas.tool == t).clicked() {
-			self.set_view_mode(ViewMode::Page);
-			self.canvas.set_tool(t);
-			if matches!(t, Tool::Annot(_)) {
-				self.settings.right_panel = true;
-				if self.docs.get(self.active).is_some_and(|d| d.selection.is_empty()) {
-					self.right.tab = 1;
-				}
+			self.pick_tool(t);
+		}
+	}
+
+	fn pick_tool(&mut self, t: Tool) {
+		self.set_view_mode(ViewMode::Page);
+		self.canvas.set_tool(t);
+		if matches!(t, Tool::Annot(_)) {
+			self.settings.right_panel = true;
+			if self.docs.get(self.active).is_some_and(|d| d.selection.is_empty()) {
+				self.right.tab = 1;
 			}
 		}
 	}
@@ -476,7 +582,14 @@ impl TakeoffApp {
 				}
 				let label = d.page_label(d.page);
 				if !label.starts_with("Page ") {
-					ui.label(RichText::new(label).font(theme::semibold(12.0)));
+					// The sheet name can be a long file name: cap it so the zoom and layout
+					// buttons keep their place in a narrow window.
+					let win = ui.ctx().content_rect().width();
+					let max = (win * if win < 1000.0 { 0.13 } else { 0.2 }).clamp(90.0, 320.0);
+					let full = text_width(ui, RichText::new(&label).font(theme::semibold(12.0)));
+					ui.allocate_ui_with_layout(Vec2::new(full.min(max), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+						ui.add(egui::Label::new(RichText::new(&label).font(theme::semibold(12.0))).truncate());
+					});
 				}
 				ui.add_space(10.0);
 				ui.separator();
@@ -528,7 +641,8 @@ impl TakeoffApp {
 						ui.label(RichText::new(format!("{} {}", i::SCALING, describe_scale(s, w_pt, h_pt))).size(12.0).color(p.text2));
 					}
 					None => {
-						if ui.add(egui::Button::new(RichText::new(format!("{} No scale — set one", i::CIRCLE_ALERT)).size(12.0).color(p.warning)).frame(false)).clicked() {
+						let text = if ui.ctx().content_rect().width() < 1000.0 { format!("{} No scale", i::CIRCLE_ALERT) } else { format!("{} No scale — set one", i::CIRCLE_ALERT) };
+						if ui.add(egui::Button::new(RichText::new(text).size(12.0).color(p.warning)).frame(false)).on_hover_text("No scale on this page: set one in the Takeoff panel").clicked() {
 							self.right.tab = 0;
 							self.settings.right_panel = true;
 						}
@@ -557,7 +671,15 @@ impl TakeoffApp {
 						let doc = d.doc.lock();
 						(doc.data.marks.iter().filter(|m| m.page == d.page).count(), doc.data.measurements.iter().filter(|m| m.page == d.page).count(), doc.data.annotations.iter().filter(|a| a.page == d.page).count())
 					};
-					ui.label(RichText::new(format!("{marks} counts · {meas} measurements · {ann} markups on this page")).size(12.0).color(p.muted));
+					// Narrow window: the short form, with the long one on hover.
+					let long = format!("{marks} counts · {meas} measurements · {ann} markups on this page");
+					let short = format!("{marks} · {meas} · {ann}");
+					let room = ui.available_width() - 12.0;
+					if text_width(ui, RichText::new(&long).size(12.0)) < room {
+						ui.label(RichText::new(&long).size(12.0).color(p.muted));
+					} else if text_width(ui, RichText::new(&short).size(12.0)) < room {
+						ui.label(RichText::new(short).size(12.0).color(p.muted)).on_hover_text(long);
+					}
 					if !d.selection.is_empty() {
 						ui.separator();
 						ui.label(RichText::new(format!("{} selected", d.selection.len())).size(12.0).color(p.selection));
@@ -796,5 +918,129 @@ impl TakeoffApp {
 				}
 			}
 		}
+	}
+}
+
+/// Width of an icon button plus its spacing, and of a separator, in the tools row.
+const ICON_W: f32 = 32.0;
+const SEP_W: f32 = 13.0;
+
+/// One thing in the tools row, in order; the tail that doesn't fit goes in "More tools".
+#[derive(Clone, Copy)]
+enum ToolItem {
+	Sep,
+	Group(&'static str),
+	Tool(Tool),
+}
+
+fn tool_row_items() -> Vec<ToolItem> {
+	let mut v = vec![ToolItem::Tool(Tool::Select), ToolItem::Tool(Tool::Pan), ToolItem::Sep, ToolItem::Group("Measure")];
+	v.extend(Tool::MEASURE.into_iter().map(ToolItem::Tool));
+	v.extend([ToolItem::Sep, ToolItem::Group("Markup")]);
+	v.extend(Tool::MARKUP.into_iter().map(ToolItem::Tool));
+	v.push(ToolItem::Sep);
+	v
+}
+
+/// Longest tab label, in characters (≈ 200 px at the tab font size).
+const TAB_LABEL_CHARS: usize = 30;
+
+fn text_width(ui: &egui::Ui, text: RichText) -> f32 {
+	egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button).size().x
+}
+
+/// Short tab labels that keep what tells drawings apart: drop the `.pdf`, strip a long
+/// prefix every open tab shares (backed off to a `_`/`-`/space/`.` boundary so a sheet
+/// number stays whole) and shown as a leading "…", then a middle ellipsis past `max` chars.
+pub(crate) fn tab_labels(names: &[&str], max: usize) -> Vec<String> {
+	let stems: Vec<Vec<char>> = names.iter().map(|n| strip_pdf(n).chars().collect()).collect();
+	let mut cut = 0;
+	if stems.len() > 1 {
+		let first = &stems[0];
+		let common = stems[1..].iter().map(|s| first.iter().zip(s).take_while(|(a, b)| a == b).count()).min().unwrap_or(0);
+		let mut c = common;
+		while c > 0 && !matches!(first[c - 1], '_' | '-' | ' ' | '.') {
+			c -= 1;
+		}
+		// Only worth it when the shared part is long, and every label keeps something.
+		if c >= 8 && stems.iter().all(|s| s.len() >= c + 2) {
+			cut = c;
+		}
+	}
+	stems
+		.iter()
+		.map(|s| {
+			let rest = &s[cut..];
+			let lead = if cut > 0 { 1 } else { 0 };
+			if rest.len() + lead <= max {
+				format!("{}{}", if cut > 0 { "…" } else { "" }, rest.iter().collect::<String>())
+			} else {
+				middle_ellipsis(rest, max)
+			}
+		})
+		.collect()
+}
+
+fn strip_pdf(name: &str) -> &str {
+	match name.len().checked_sub(4) {
+		Some(i) if name.is_char_boundary(i) && name[i..].eq_ignore_ascii_case(".pdf") => &name[..i],
+		_ => name,
+	}
+}
+
+/// `max` chars with a "…" in the middle, biased to keep more of the end (sheet numbers live there).
+fn middle_ellipsis(s: &[char], max: usize) -> String {
+	if s.len() <= max {
+		return s.iter().collect();
+	}
+	let keep = max.saturating_sub(1).max(2);
+	let head = keep * 2 / 5;
+	let tail = keep - head;
+	format!("{}…{}", s[..head].iter().collect::<String>(), s[s.len() - tail..].iter().collect::<String>())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::tab_labels;
+
+	const ADDENDUM: [&str; 5] = [
+		"63-2025B_Addendum_3-Drawing_S223-R1.pdf",
+		"63-2025B_Addendum_3-Drawing_A055-R0.pdf",
+		"63-2025B_Addendum_3-Drawing_A700-R1.pdf",
+		"63-2025B_Addendum_3-Drawing_A116-R1.pdf",
+		"63-2025B_Addendum_3-Drawing_A111-R1.pdf",
+	];
+
+	#[test]
+	fn shared_prefix_is_stripped_to_the_sheet_number() {
+		assert_eq!(tab_labels(&ADDENDUM, 30), ["…S223-R1", "…A055-R0", "…A700-R1", "…A116-R1", "…A111-R1"]);
+		// Same discipline: the shared "A" is not split off the sheet number.
+		assert_eq!(tab_labels(&["Set_Drawing_A116-R1.pdf", "Set_Drawing_A111-R1.PDF"], 30), ["…A116-R1", "…A111-R1"]);
+	}
+
+	#[test]
+	fn single_tab_uses_a_middle_ellipsis() {
+		assert_eq!(tab_labels(&[ADDENDUM[0]], 30), ["63-2025B_Ad…_3-Drawing_S223-R1"]);
+		let one = &tab_labels(&[ADDENDUM[0]], 30)[0];
+		assert!(one.chars().count() <= 30 && one.ends_with("S223-R1"));
+		assert_eq!(tab_labels(&["plan.pdf"], 30), ["plan"]);
+	}
+
+	#[test]
+	fn short_or_unrelated_names_are_left_alone() {
+		assert_eq!(tab_labels(&["plan.pdf", "site.pdf"], 30), ["plan", "site"]);
+		// A short shared prefix isn't worth a "…".
+		assert_eq!(tab_labels(&["A-101.pdf", "A-102.pdf"], 30), ["A-101", "A-102"]);
+		// A long unshared tail still gets the middle ellipsis and keeps its end.
+		let l = tab_labels(&["Project_North_Tower_Level_03_Mechanical_Plan_M-301.pdf", "other.pdf"], 30);
+		assert_eq!(l[0].chars().count(), 30);
+		assert!(l[0].ends_with("Plan_M-301"), "{}", l[0]);
+		assert_eq!(l[1], "other");
+	}
+
+	#[test]
+	fn identical_names_do_not_vanish() {
+		assert_eq!(tab_labels(&["Drawing_Set_Sheet.pdf", "Drawing_Set_Sheet.pdf"], 30), ["…Sheet", "…Sheet"]);
+		assert_eq!(tab_labels(&["Drawing_Set_.pdf", "Drawing_Set_.pdf"], 30), ["Drawing_Set_", "Drawing_Set_"]);
 	}
 }

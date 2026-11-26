@@ -123,18 +123,17 @@ impl Read for ChainReader {
 		if self.pos >= total {
 			return Ok(0);
 		}
-		let n = if self.pos < base_len {
-			let src = &self.base[self.pos as usize..];
-			let n = src.len().min(buf.len());
-			buf[..n].copy_from_slice(&src[..n]);
-			n
-		} else {
-			let src = &self.tail[(self.pos - base_len) as usize..];
-			let n = src.len().min(buf.len());
-			buf[..n].copy_from_slice(&src[..n]);
-			n
-		};
-		self.pos += n as u64;
+		// Fill as much of `buf` as there is, across the file/update boundary:
+		// pdfium-render passes one `read` to pdfium, which takes any non-zero
+		// count as the whole block.
+		let mut n = 0;
+		while n < buf.len() && self.pos < total {
+			let src = if self.pos < base_len { &self.base[self.pos as usize..] } else { &self.tail[(self.pos - base_len) as usize..] };
+			let k = src.len().min(buf.len() - n);
+			buf[n..n + k].copy_from_slice(&src[..k]);
+			n += k;
+			self.pos += k as u64;
+		}
 		Ok(n)
 	}
 }
@@ -158,13 +157,12 @@ impl Seek for ChainReader {
 impl Drawing {
 	pub fn open(path: impl AsRef<Path>) -> Result<Self, PdfError> {
 		let path = path.as_ref().to_path_buf();
-		// Two threads loading at once can fail inside pdfium (parallel
-		// subagents each open the drawing): one load at a time.
-		static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-		let doc = {
-			let _one = OPENING.lock().unwrap_or_else(|e| e.into_inner());
-			pdfium()?.load_pdf_from_file(&path, None)?
-		};
+		// Several threads (one render worker per tab, the AI's tools) use
+		// pdfium at once; pdfium-render's `thread_safe` feature serialises
+		// every call (0.9.5+; 0.9.4 left page sizes, renders and text
+		// unlocked, which broke pdfium for the whole process; see
+		// tests/concurrent_open.rs).
+		let doc = pdfium()?.load_pdf_from_file(&path, None)?;
 		// Layer list is optional: a parse failure just means "no layer control".
 		let layers = layers::LayerInfo::read(&path).ok().flatten();
 		Ok(Self { doc, path, layers, hidden: HashSet::new() })

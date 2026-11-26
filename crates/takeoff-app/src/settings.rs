@@ -107,7 +107,7 @@ impl Settings {
 }
 
 pub fn config_dir() -> PathBuf {
-	let d = dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Takeoff Desk");
+	let d = takeoff_core::appdir::config_dir(dirs::config_dir());
 	let _ = std::fs::create_dir_all(&d);
 	d
 }

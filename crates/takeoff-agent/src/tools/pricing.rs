@@ -25,7 +25,7 @@ const MAX_TABLE_CHARS: usize = 40_000;
 /// Where the app keeps the price book: `<config dir>/Takeoff Desk/pricebook.json`,
 /// the same folder as the app's settings.
 pub fn default_price_book_path() -> PathBuf {
-	pricebook::path_in(&dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Takeoff Desk"))
+	pricebook::path_in(&takeoff_core::appdir::config_dir(dirs::config_dir()))
 }
 
 fn book_path(ctx: &ToolCtx) -> PathBuf {

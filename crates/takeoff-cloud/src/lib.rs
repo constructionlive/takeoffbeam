@@ -231,7 +231,7 @@ pub mod token {
 	}
 
 	fn fallback_path() -> Option<std::path::PathBuf> {
-		Some(dirs::config_dir()?.join("Takeoff Desk").join("cloud-token.json"))
+		Some(takeoff_core::appdir::config_dir(dirs::config_dir()).join("cloud-token.json"))
 	}
 
 	pub fn save(token: &str, account: &Account) -> Result<(), String> {

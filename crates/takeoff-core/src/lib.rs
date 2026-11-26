@@ -9,6 +9,7 @@
 //! settings), so a platform file loads here unchanged and a Takeoff Desk file
 //! imports into the platform (which keeps the parts it knows).
 
+pub mod appdir;
 pub mod coords;
 pub mod docmap;
 pub mod doc;
