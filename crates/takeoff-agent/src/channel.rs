@@ -1,8 +1,9 @@
-//! Subscription channels: run a Bench turn on the estimator's own Claude Code
-//! or Codex CLI (their Claude / ChatGPT plan) instead of an API endpoint.
+//! Subscription channels: run a Bench turn on the estimator's own Claude Code,
+//! Codex or GitHub Copilot CLI (their Claude / ChatGPT / Copilot plan), or on
+//! OpenCode, instead of an API endpoint.
 //!
 //! The CLI runs headless (`claude -p --output-format stream-json`, `codex exec
-//! --json`) in a scratch folder, with the Bench instructions in front of the
+//! --json`, `copilot --output-format json`…) in a scratch folder, with the Bench instructions in front of the
 //! chat, and gets the drawing tools from the app over MCP: the CLI launches
 //! this app's own executable with [`BRIDGE_ARG`], which pipes its stdio to a
 //! [`ToolHost`] listening on localhost inside the app. Tools run against the
@@ -54,10 +55,12 @@ pub enum Channel {
 	Codex,
 	/// OpenCode: free models (DeepSeek and others) or the person's own provider keys.
 	OpenCode,
+	/// GitHub Copilot CLI (`copilot`): the person's GitHub Copilot plan.
+	Copilot,
 }
 
 impl Channel {
-	pub const ALL: [Channel; 3] = [Channel::ClaudeCode, Channel::Codex, Channel::OpenCode];
+	pub const ALL: [Channel; 4] = [Channel::ClaudeCode, Channel::Codex, Channel::OpenCode, Channel::Copilot];
 
 	/// Stored in settings (`claude:<model>`) and in [`ExternalThread::channel`].
 	pub fn key(self) -> &'static str {
@@ -65,6 +68,7 @@ impl Channel {
 			Channel::ClaudeCode => "claude",
 			Channel::Codex => "codex",
 			Channel::OpenCode => "opencode",
+			Channel::Copilot => "copilot",
 		}
 	}
 
@@ -77,6 +81,7 @@ impl Channel {
 			Channel::ClaudeCode => "Claude Code",
 			Channel::Codex => "Codex",
 			Channel::OpenCode => "OpenCode",
+			Channel::Copilot => "GitHub Copilot",
 		}
 	}
 
@@ -85,6 +90,7 @@ impl Channel {
 			Channel::ClaudeCode => "Claude Pro, Max, Team or Enterprise",
 			Channel::Codex => "ChatGPT Plus, Pro, Business or Enterprise",
 			Channel::OpenCode => "Free models, or your own provider keys",
+			Channel::Copilot => "GitHub Copilot Free, Pro, Pro+, Business or Enterprise",
 		}
 	}
 
@@ -95,21 +101,24 @@ impl Channel {
 			Channel::Codex => "npm install -g @openai/codex",
 			Channel::OpenCode if cfg!(windows) => "npm install -g opencode-ai",
 			Channel::OpenCode => "curl -fsSL https://opencode.ai/install | bash",
+			Channel::Copilot => "npm install -g @github/copilot",
 		}
 	}
 
 	/// Installing it needs Node.js (npm) first.
 	pub fn needs_node(self) -> bool {
-		self == Channel::Codex || (self == Channel::OpenCode && cfg!(windows))
+		matches!(self, Channel::Codex | Channel::Copilot) || (self == Channel::OpenCode && cfg!(windows))
 	}
 
 	/// Oldest release with everything Takeoff Desk uses (`--tools`, `--mcp-config`,
-	/// `dontAsk`, `auth status --json`… / `exec --json`, `workspace-write`, `debug models`).
+	/// `dontAsk`, `auth status --json`… / `exec --json`, `workspace-write`, `debug models` /
+	/// `--output-format json`, `--additional-mcp-config`, `--usage-output-file`).
 	pub fn min_version(self) -> &'static str {
 		match self {
 			Channel::ClaudeCode => "2.1.40",
 			Channel::Codex => "0.140.0",
 			Channel::OpenCode => "1.18.33",
+			Channel::Copilot => "1.0.116",
 		}
 	}
 
@@ -118,6 +127,8 @@ impl Channel {
 			Channel::ClaudeCode => "claude update",
 			Channel::Codex => "npm install -g @openai/codex@latest",
 			Channel::OpenCode => "opencode upgrade",
+			// npm installs don't update themselves (only standalone builds do).
+			Channel::Copilot => "npm install -g @github/copilot@latest",
 		}
 	}
 
@@ -126,6 +137,8 @@ impl Channel {
 			Channel::ClaudeCode => "claude auth login",
 			Channel::Codex => "codex login",
 			Channel::OpenCode => "opencode auth login",
+			// Browser sign-in; `/login` inside `copilot`, or `gh auth login`, work too.
+			Channel::Copilot => "copilot login",
 		}
 	}
 
@@ -192,7 +205,7 @@ fn bundled(channel: Channel) -> Vec<PathBuf> {
 		let apps: &[&str] = match channel {
 			Channel::Codex => &["ChatGPT.app/Contents/Resources/codex", "Codex.app/Contents/Resources/codex"],
 			Channel::ClaudeCode => &["Claude.app/Contents/Resources/claude"],
-			Channel::OpenCode => &[],
+			Channel::OpenCode | Channel::Copilot => &[],
 		};
 		for root in [PathBuf::from("/Applications"), dirs::home_dir().unwrap_or_default().join("Applications")] {
 			out.extend(apps.iter().map(|a| root.join(a)));
@@ -370,6 +383,7 @@ pub fn login_command_for(channel: Channel, exe: &Path) -> String {
 		Channel::ClaudeCode => format!("{quoted} auth login"),
 		Channel::Codex => format!("{quoted} login"),
 		Channel::OpenCode => format!("{quoted} auth login"),
+		Channel::Copilot => format!("{quoted} login"),
 	}
 }
 
@@ -386,13 +400,14 @@ pub fn update(channel: Channel, exe: &Path) -> Result<String, String> {
 			c.arg("upgrade");
 			c
 		}
-		Channel::Codex => {
+		Channel::Codex | Channel::Copilot => {
 			if exe.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")) {
 				return Err("This Codex ships inside the ChatGPT app: update the ChatGPT app, or install the standalone CLI with `npm install -g @openai/codex@latest`.".into());
 			}
-			let npm = search_dirs().into_iter().map(|d| d.join(if cfg!(windows) { "npm.cmd" } else { "npm" })).find(|p| p.is_file()).ok_or("npm not found: install Node.js, or update Codex the way you installed it.")?;
+			let npm = search_dirs().into_iter().map(|d| d.join(if cfg!(windows) { "npm.cmd" } else { "npm" })).find(|p| p.is_file()).ok_or_else(|| format!("npm not found: install Node.js, or update {} the way you installed it.", channel.name()))?;
 			let mut c = command(&npm);
-			c.args(["install", "-g", "@openai/codex@latest"]);
+			let package = if channel == Channel::Copilot { "@github/copilot@latest" } else { "@openai/codex@latest" };
+			c.args(["install", "-g", package]);
 			c
 		}
 	};
@@ -443,6 +458,24 @@ pub fn status(channel: Channel) -> ChannelStatus {
 			st.signed_in = Some(true);
 			st.account = Some("free models".into());
 		}
+		Channel::Copilot => {
+			// Copilot has no sign-in status command. It signs in with a token in
+			// the environment, its own `copilot login` (kept in the system keychain)
+			// or the GitHub CLI's login. The first and last can be checked; when
+			// neither is there, say "not checked" rather than block a keychain login.
+			let _ = a;
+			if ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) {
+				st.signed_in = Some(true);
+				st.account = Some("token in the environment".into());
+			} else if let Some(gh) = search_dirs().into_iter().map(|d| d.join(if cfg!(windows) { "gh.exe" } else { "gh" })).find(|p| p.is_file()) {
+				let mut g = command(&gh);
+				g.args(["auth", "status"]);
+				if run(g, "", Duration::from_secs(20)).is_ok_and(|r| r.ok) {
+					st.signed_in = Some(true);
+					st.account = Some("GitHub account".into());
+				}
+			}
+		}
 		Channel::Codex => {
 			a.args(["login", "status"]);
 			if let Ok(r) = run(a, "", Duration::from_secs(20)) {
@@ -485,6 +518,17 @@ pub fn models(channel: Channel, exe: &Path) -> Result<Vec<ChannelModel>, String>
 				return Err(tail(&r.stderr, 3));
 			}
 			Ok(parse_opencode_models(&r.stdout))
+		}
+		Channel::Copilot => {
+			// No model-list command: `copilot help config` lists the ids `--model`
+			// takes. Which of them a plan allows shows up when one is tested.
+			let mut c = command(exe);
+			c.args(["help", "config"]);
+			let r = run(c, "", Duration::from_secs(30))?;
+			if !r.ok {
+				return Err(tail(&r.stderr, 3));
+			}
+			Ok(parse_copilot_models(&r.stdout))
 		}
 		Channel::Codex => {
 			let mut c = command(exe);
@@ -538,6 +582,38 @@ fn parse_opencode_models(text: &str) -> Vec<ChannelModel> {
 	}
 	out.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.label.cmp(&b.1.label)));
 	out.into_iter().map(|(_, m)| m).collect()
+}
+
+/// The quoted ids under the `` `model`: `` entry of `copilot help config`.
+fn parse_copilot_models(text: &str) -> Vec<ChannelModel> {
+	let mut out = vec![ChannelModel { id: String::new(), label: "Default".into(), note: "Your Copilot default (Auto: Copilot picks from your plan)".into() }];
+	let mut inside = false;
+	for line in text.lines() {
+		let t = line.trim();
+		if t.starts_with("`model`:") {
+			inside = true;
+			continue;
+		}
+		if !inside {
+			continue;
+		}
+		match t.strip_prefix("- \"").and_then(|r| r.strip_suffix('"')) {
+			Some(id) if !id.is_empty() => {
+				let note = match id.split('-').next().unwrap_or("") {
+					"claude" => "Anthropic",
+					"gpt" => "OpenAI",
+					"gemini" => "Google",
+					"grok" => "xAI",
+					"mai" => "Microsoft",
+					_ => "",
+				};
+				out.push(ChannelModel { id: id.to_string(), label: id.to_string(), note: note.into() });
+			}
+			_ if t.is_empty() || t.starts_with('`') => break,
+			_ => {}
+		}
+	}
+	out
 }
 
 fn parse_codex_models(v: &Value) -> Vec<ChannelModel> {
@@ -605,6 +681,31 @@ pub fn test_model(channel: Channel, exe: &Path, model: &str, workdir: &Path) -> 
 				(_, Some(e)) => Err(e),
 				(true, None) => Ok("Works".into()),
 				(false, None) => Err(tail(&format!("{}\n{}", r.stdout, r.stderr), 3)),
+			}
+		}
+		Channel::Copilot => {
+			// The prompt comes on stdin; no tools at all.
+			c.args(["--output-format", "json", "--no-auto-update", "--disable-builtin-mcps", "--no-ask-user", "--no-custom-instructions", "--deny-tool=shell", "--deny-tool=write", "--deny-tool=url", "--deny-tool=memory"]);
+			if !model.is_empty() {
+				c.args(["--model", model]);
+			}
+			let r = run(c, prompt, Duration::from_secs(120))?;
+			let mut p = CopilotParser::default();
+			let mut err = None;
+			let mut text = false;
+			for line in r.stdout.lines() {
+				for ev in p.line(line) {
+					match ev {
+						Ev::Error(e) => err = Some(e),
+						Ev::Text(_) => text = true,
+						_ => {}
+					}
+				}
+			}
+			match (text, err) {
+				(_, Some(e)) => Err(e),
+				(true, None) => Ok(p.model.map(|m| format!("Works · {m}")).unwrap_or_else(|| "Works".into())),
+				(false, None) => Err(copilot_stderr(&r.stderr)),
 			}
 		}
 		Channel::Codex => {
@@ -695,6 +796,7 @@ fn channel_note(channel: Channel, sweeps: bool, workspace: bool) -> String {
 		Channel::ClaudeCode => " (here they are named mcp__takeoff__view, mcp__takeoff__add_marks and so on)",
 		Channel::Codex => "",
 		Channel::OpenCode => " (here they are named takeoff_view, takeoff_add_marks and so on)",
+		Channel::Copilot => " (here they are named takeoff-view, takeoff-add_marks and so on)",
 	};
 	let mut s = format!(
 		"\n\n# This session\n\nYou are running in {} on the estimator's own account. Your drawing tools come from the MCP server \"{SERVER}\"{names}. {reach} Each message starts with a [Viewer: …] line saying what the estimator is looking at.",
@@ -779,6 +881,7 @@ fn run_turn(shared: &Arc<Shared>, addr: SocketAddr, session: &Arc<Mutex<ChatSess
 		("", Channel::ClaudeCode) => "claude".to_string(),
 		("", Channel::Codex) => "gpt".to_string(),
 		("", Channel::OpenCode) => "opencode".to_string(),
+		("", Channel::Copilot) => "copilot".to_string(),
 		(m, _) => m.to_string(),
 	};
 	shared.begin(Link { tx: tx.clone(), session: session.clone(), cancel: cancel.clone(), current_page: turn.current_page, model: dialect_model, sweeps: turn.sweeps.clone(), pending: pending.clone(), workspace: turn.workspace.clone(), others: turn.others.clone() });
@@ -788,7 +891,8 @@ fn run_turn(shared: &Arc<Shared>, addr: SocketAddr, session: &Arc<Mutex<ChatSess
 	for attempt in 0..2 {
 		let preamble = if resume.is_none() { history_preamble(&session.lock()) } else { String::new() };
 		let prompt = match (turn.channel, resume.is_some()) {
-			(Channel::Codex | Channel::OpenCode, false) => format!("<takeoff_desk_instructions>\n{system}\n</takeoff_desk_instructions>\n\n{preamble}{ctx_line}\n\n{user_text}"),
+			// No system-prompt flag on these: the instructions open the conversation.
+			(Channel::Codex | Channel::OpenCode | Channel::Copilot, false) => format!("<takeoff_desk_instructions>\n{system}\n</takeoff_desk_instructions>\n\n{preamble}{ctx_line}\n\n{user_text}"),
 			_ => format!("{preamble}{ctx_line}\n\n{user_text}"),
 		};
 		let out = run_cli(&turn, &bridge, &shared.pdf, &system, resume.as_deref(), &prompt, session, &pending, tx, cancel);
@@ -893,6 +997,43 @@ fn cli_command(turn: &ChannelTurn, bridge: &Bridge, pdf: &Path, system: &str, re
 			c.env("MCP_TOOL_TIMEOUT", (TOOL_TIMEOUT_SECS * 1000).to_string());
 			c.env("MCP_TIMEOUT", "30000");
 		}
+		Channel::Copilot => {
+			// Our server for this run only (`--additional-mcp-config` adds to, and
+			// never writes, the person's ~/.copilot). "timeout" is per tool call, in ms.
+			let mcp = json!({ "mcpServers": { SERVER: {
+				"type": "local",
+				"command": bridge.exe,
+				"args": [BRIDGE_ARG, bridge.addr],
+				"env": { TOKEN_ENV: bridge.token },
+				"tools": ["*"],
+				"timeout": TOOL_TIMEOUT_SECS * 1000,
+			}}});
+			// The prompt comes on stdin (no -p: long prompts overflow a command line).
+			c.args(["--output-format", "json", "--stream", "on", "--no-auto-update", "--no-ask-user", "--disable-builtin-mcps"]);
+			c.arg("--additional-mcp-config").arg(mcp.to_string());
+			c.arg(format!("--allow-tool={SERVER}"));
+			if turn.workspace.is_some() {
+				// Its own shell and file edits in the workspace (the working directory), and the web.
+				c.args(["--allow-tool=shell", "--allow-tool=write", "--allow-all-urls"]);
+			} else {
+				// Only the drawing tools: no shell, file edits, web or memory (deny beats any allow).
+				c.args(["--deny-tool=shell", "--deny-tool=write", "--deny-tool=url", "--deny-tool=memory", "--disallow-temp-dir"]);
+			}
+			// The folders holding the attached pictures, so its view tool may open them.
+			let mut dirs: Vec<&Path> = turn.images.iter().filter_map(|im| im.path.parent()).collect();
+			dirs.dedup();
+			for d in dirs {
+				c.arg("--add-dir").arg(d);
+			}
+			c.arg("--usage-output-file").arg(copilot_usage_file(bridge));
+			if !turn.model.is_empty() {
+				c.args(["--model", &turn.model]);
+			}
+			if let Some(id) = resume {
+				c.arg(format!("--resume={id}"));
+			}
+			let _ = system; // sent in the first message (see run_turn)
+		}
 		Channel::Codex => {
 			c.arg("exec");
 			c.args(["--json", "--skip-git-repo-check"]);
@@ -922,6 +1063,14 @@ fn cli_command(turn: &ChannelTurn, bridge: &Bridge, pdf: &Path, system: &str, re
 	c
 }
 
+/// Where Copilot writes its token counts when the run ends (its JSON stream has none).
+fn copilot_usage_file(bridge: &Bridge) -> PathBuf {
+	// Named after the bridge (one turn at a time each), without putting its token in a file name.
+	let mut h = std::collections::hash_map::DefaultHasher::new();
+	h.write(bridge.token.as_bytes());
+	std::env::temp_dir().join(format!("takeoff-copilot-usage-{:016x}.json", h.finish()))
+}
+
 #[derive(Default)]
 struct CliOutcome {
 	steps: u32,
@@ -946,6 +1095,10 @@ fn run_cli(
 ) -> CliOutcome {
 	let mut out = CliOutcome::default();
 	let mut cmd = cli_command(turn, bridge, pdf, system, resume);
+	let usage_file = (turn.channel == Channel::Copilot).then(|| copilot_usage_file(bridge));
+	if let Some(f) = &usage_file {
+		let _ = std::fs::remove_file(f);
+	}
 	let mut child = match cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
 		Ok(c) => c,
 		Err(e) => {
@@ -986,6 +1139,7 @@ fn run_cli(
 		Channel::ClaudeCode => Box::new(ClaudeParser::default()),
 		Channel::Codex => Box::new(CodexParser::default()),
 		Channel::OpenCode => Box::new(OpenCodeParser::default()),
+		Channel::Copilot => Box::new(CopilotParser::default()),
 	};
 	let mut done = false;
 	let mut foreign = Vec::new();
@@ -1041,13 +1195,23 @@ fn run_cli(
 	}
 	finished.store(true, Ordering::Relaxed);
 	let status = child.lock().wait();
+	if let Some(f) = &usage_file {
+		if let Some((prompt, completion)) = std::fs::read_to_string(f).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| copilot_usage(&v)) {
+			let mut s = session.lock();
+			s.prompt_tokens = prompt.max(s.prompt_tokens);
+			s.completion_tokens += completion;
+			drop(s);
+			let _ = tx.send(AgentEvent::Usage { prompt_tokens: prompt, completion_tokens: completion });
+		}
+		let _ = std::fs::remove_file(f);
+	}
 	if cancel.load(Ordering::Relaxed) {
 		out.error = None;
 		return out;
 	}
 	if !done && out.error.is_none() {
 		out.failed = true;
-		let err = tail(&stderr.lock(), 4);
+		let err = if turn.channel == Channel::Copilot { copilot_stderr(&stderr.lock()) } else { tail(&stderr.lock(), 4) };
 		let code = status.ok().and_then(|s| s.code()).map(|c| format!(" (exit code {c})")).unwrap_or_default();
 		out.error = Some(if err.is_empty() { format!("{} stopped without finishing{code}", turn.channel.name()) } else { format!("{}: {err}", turn.channel.name()) });
 	}
@@ -1090,7 +1254,7 @@ mod tests {
 		let bridge = Bridge { exe: PathBuf::from("/x/takeoff-desk"), addr: "127.0.0.1:1".into(), token: "t".into() };
 		let ws = std::env::temp_dir().join("takeoff-test-ws");
 		let pdf = std::env::temp_dir().join("plans").join("E-101.pdf");
-		for ch in [Channel::ClaudeCode, Channel::Codex, Channel::OpenCode] {
+		for ch in Channel::ALL {
 			let turn = bench_turn(ch, Some(ws.clone()));
 			let c = cli_command(&turn, &bridge, &pdf, "sys", None);
 			assert_eq!(env_of(&c, "TAKEOFF_PDF"), Some(pdf.clone().into_os_string()), "{ch:?}");
@@ -1112,7 +1276,7 @@ mod tests {
 	fn cli_without_workspace() {
 		let bridge = Bridge { exe: PathBuf::from("/x/takeoff-desk"), addr: "127.0.0.1:1".into(), token: "t".into() };
 		let pdf = std::env::temp_dir().join("E-101.pdf");
-		for ch in [Channel::ClaudeCode, Channel::Codex] {
+		for ch in [Channel::ClaudeCode, Channel::Codex, Channel::Copilot] {
 			let turn = bench_turn(ch, None);
 			let c = cli_command(&turn, &bridge, &pdf, "sys", None);
 			assert_eq!(env_of(&c, "TAKEOFF_PDF"), None, "{ch:?}");
@@ -1280,7 +1444,8 @@ mod tests {
 		} else {
 			assert!(c.contains("install.sh"));
 		}
-		assert!(Channel::Codex.needs_node() && !Channel::ClaudeCode.needs_node());
+		assert!(Channel::Codex.needs_node() && Channel::Copilot.needs_node() && !Channel::ClaudeCode.needs_node());
+		assert_eq!(Channel::from_key("copilot"), Some(Channel::Copilot));
 		let l = login_command_for(Channel::ClaudeCode, Path::new("/Users/o'brien/.local/bin/claude"));
 		if !cfg!(windows) {
 			assert_eq!(l, "'/Users/o'\\''brien/.local/bin/claude' auth login");
@@ -1292,6 +1457,8 @@ mod tests {
 		assert_eq!(parse_version("2.1.300 (Claude Code)"), Some((2, 1, 300)));
 		assert_eq!(parse_version("codex-cli 0.162.1"), Some((0, 162, 1)));
 		assert_eq!(parse_version("no version here"), None);
+		assert_eq!(parse_version("GitHub Copilot CLI 1.0.116."), Some((1, 0, 116)));
+		assert!(too_old(Channel::Copilot, "GitHub Copilot CLI 1.0.99.") && !too_old(Channel::Copilot, "GitHub Copilot CLI 1.0.116."));
 		assert!(too_old(Channel::ClaudeCode, "2.0.77 (Claude Code)"));
 		assert!(too_old(Channel::ClaudeCode, "2.1.39 (Claude Code)"));
 		assert!(!too_old(Channel::ClaudeCode, "2.1.40 (Claude Code)"));
@@ -1301,6 +1468,122 @@ mod tests {
 		assert!(!too_old(Channel::Codex, "codex-cli 0.162.1"));
 		assert!(!too_old(Channel::Codex, "something odd"), "unknown format is let through, not blocked");
 		assert!(outdated_message(Channel::ClaudeCode, "2.0.77 (Claude Code)").contains("2.0.77 is too old"));
+	}
+
+	fn args_of(c: &Command) -> Vec<String> {
+		c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+	}
+
+	/// Copilot: our MCP server for this run only, with the long tool timeout;
+	/// only the drawing tools without the workspace; resume by session id.
+	#[test]
+	fn copilot_command() {
+		let bridge = Bridge { exe: PathBuf::from("/x/takeoff-desk"), addr: "127.0.0.1:1".into(), token: "t".into() };
+		let pdf = std::env::temp_dir().join("E-101.pdf");
+		let turn = ChannelTurn { model: "claude-sonnet-5.5".into(), ..bench_turn(Channel::Copilot, None) };
+		let a = args_of(&cli_command(&turn, &bridge, &pdf, "sys", Some("962a23bc")));
+		assert!(!a.iter().any(|x| x == "-p" || x == "sys"), "prompt and instructions go on stdin: {a:?}");
+		let cfg = &a[a.iter().position(|x| x == "--additional-mcp-config").unwrap() + 1];
+		let v: Value = serde_json::from_str(cfg).unwrap();
+		assert_eq!(v["mcpServers"][SERVER]["args"], json!([BRIDGE_ARG, "127.0.0.1:1"]));
+		assert_eq!(v["mcpServers"][SERVER]["env"][TOKEN_ENV], "t");
+		assert_eq!(v["mcpServers"][SERVER]["timeout"], TOOL_TIMEOUT_SECS * 1000);
+		for f in ["--allow-tool=takeoff", "--deny-tool=shell", "--deny-tool=write", "--resume=962a23bc", "--disable-builtin-mcps", "--no-ask-user"] {
+			assert!(a.iter().any(|x| x == f), "missing {f}: {a:?}");
+		}
+		assert_eq!(a[a.iter().position(|x| x == "--model").unwrap() + 1], "claude-sonnet-5.5");
+		let ws = bench_turn(Channel::Copilot, Some(std::env::temp_dir().join("takeoff-test-ws")));
+		let a = args_of(&cli_command(&ws, &bridge, &pdf, "sys", None));
+		assert!(a.iter().any(|x| x == "--allow-tool=shell") && !a.iter().any(|x| x.starts_with("--deny-tool")), "{a:?}");
+		assert!(!a.iter().any(|x| x == "--model" || x.starts_with("--resume")), "{a:?}");
+		assert!(channel_note(Channel::Copilot, false, false).contains("takeoff-view"));
+	}
+
+	/// Recorded from `copilot --output-format json` 1.0.116 (trimmed): a call to
+	/// our tool, a shell command, then the streamed answer.
+	#[test]
+	fn copilot_stream() {
+		let lines = [
+			r#"{"type":"session.start","data":{"sessionId":"962a23bc-ea85-49d7-a107-c4413bd2403a","version":1,"producer":"copilot-agent","copilotVersion":"1.0.116","context":{"cwd":"/tmp/w"}},"id":"e1","timestamp":"2026-11-26T19:57:39.951Z","parentId":null}"#,
+			r#"{"type":"session.mcp_server_status_changed","data":{"serverName":"takeoff","status":"connected","configSource":"user"},"ephemeral":true,"id":"e2"}"#,
+			r#"{"type":"assistant.turn_start","data":{"turnId":"0","agentMode":"interactive"},"id":"e3"}"#,
+			r#"{"type":"assistant.tool_call_delta","data":{"toolCallId":"call_F7","toolName":"takeoff-view","toolType":"function","inputDelta":"{\""},"ephemeral":true,"id":"e4"}"#,
+			r#"{"type":"assistant.message","data":{"messageId":"m1","model":"mai-code-2-flash","providerId":"copilot","content":"","toolRequests":[{"toolCallId":"call_F7","name":"takeoff-view","arguments":{"page":1},"type":"function","mcpServerName":"takeoff","mcpToolName":"view"}],"turnId":"0"},"id":"e5"}"#,
+			r#"{"type":"tool.execution_start","data":{"toolCallId":"call_F7","toolName":"takeoff-view","arguments":{"page":1},"turnId":"0","mcpServerName":"takeoff","mcpToolName":"view"},"id":"e6"}"#,
+			r#"{"type":"tool.execution_complete","data":{"toolCallId":"call_F7","success":true,"result":{"content":"v1 · page 1: three black squares"}},"id":"e7"}"#,
+			r#"{"type":"tool.execution_start","data":{"toolCallId":"call_IQ","toolName":"bash","arguments":{"command":"echo hello","description":"Print hello"},"turnId":"1","toolTitle":"Running command"},"id":"e8"}"#,
+			r#"{"type":"tool.shell_output","data":{"toolCallId":"call_IQ","stream":"stdout","text":"hello\n","sequence":0},"ephemeral":true,"id":"e9"}"#,
+			r#"{"type":"tool.execution_complete","data":{"toolCallId":"call_IQ","shellExecution":{"exitCode":0},"success":true,"result":{"content":"hello\n<shellId: 0 completed with exit code 0>"}},"id":"e10"}"#,
+			r#"{"type":"assistant.message_start","data":{"messageId":"m3","phase":"final_answer"},"ephemeral":true,"id":"e11"}"#,
+			r#"{"type":"assistant.message_delta","data":{"messageId":"m3","deltaContent":"Page"},"ephemeral":true,"id":"e12"}"#,
+			r#"{"type":"assistant.message_delta","data":{"messageId":"m3","deltaContent":" 1 shows three black squares."},"ephemeral":true,"id":"e13"}"#,
+			r#"{"type":"assistant.message","data":{"messageId":"m3","model":"mai-code-2-flash","content":"Page 1 shows three black squares.","toolRequests":[],"phase":"final_answer"},"id":"e14"}"#,
+			r#"{"type":"assistant.idle","data":{},"ephemeral":true,"id":"e15"}"#,
+			r#"{"type":"result","timestamp":"2026-11-26T19:57:45.458Z","sessionId":"962a23bc-ea85-49d7-a107-c4413bd2403a","exitCode":0,"usage":{"premiumRequests":1}}"#,
+		];
+		let mut p = CopilotParser::default();
+		let evs = feed(&mut p, &lines);
+		assert_eq!(
+			evs,
+			vec![
+				Ev::Thread("962a23bc-ea85-49d7-a107-c4413bd2403a".into()),
+				Ev::OwnToolUse,
+				Ev::ToolStarted { id: "call_IQ".into(), name: "bash".into(), args: json!({"command": "echo hello", "description": "Print hello"}) },
+				Ev::ToolFinished { id: "call_IQ".into(), ok: true, summary: "hello".into() },
+				Ev::Text("Page".into()),
+				Ev::Text(" 1 shows three black squares.".into()),
+				Ev::Done,
+			]
+		);
+		assert_eq!(p.model.as_deref(), Some("mai-code-2-flash"));
+	}
+
+	/// A whole message that was not streamed still shows, after a blank line.
+	#[test]
+	fn copilot_unstreamed_messages() {
+		let evs = feed(
+			&mut CopilotParser::default(),
+			&[
+				r#"{"type":"assistant.message","data":{"messageId":"a","content":"Looking.","toolRequests":[]}}"#,
+				r#"{"type":"assistant.reasoning_delta","data":{"reasoningId":"r","deltaContent":"Count rows."}}"#,
+				r#"{"type":"assistant.message","data":{"messageId":"b","content":"Found 3.","toolRequests":[]}}"#,
+			],
+		);
+		assert_eq!(evs, vec![Ev::Text("Looking.".into()), Ev::Reasoning("Count rows.".into()), Ev::Text("\n\n".into()), Ev::Text("Found 3.".into())]);
+	}
+
+	/// Recorded: an unknown model fails with session.error, then result exitCode 1.
+	#[test]
+	fn copilot_errors() {
+		let evs = feed(
+			&mut CopilotParser::default(),
+			&[
+				r#"{"type":"session.error","data":{"errorType":"query","message":"Execution failed: Model \"no-such-model\" is not available."},"id":"x"}"#,
+				r#"{"type":"result","sessionId":"41f1ebff","exitCode":1,"usage":{"premiumRequests":0}}"#,
+			],
+		);
+		assert_eq!(evs, vec![Ev::Error("GitHub Copilot: Execution failed: Model \"no-such-model\" is not available.".into()), Ev::Thread("41f1ebff".into()), Ev::Done]);
+		let evs = feed(&mut CopilotParser::default(), &[r#"{"type":"session.mcp_server_status_changed","data":{"serverName":"takeoff","status":"failed","error":"spawn ENOENT"}}"#]);
+		assert!(matches!(&evs[0], Ev::Error(m) if m.contains("spawn ENOENT")));
+		// Not signed in: only stderr, from Copilot 1.0.116.
+		let stderr = "Error: No authentication information found.\n\nCopilot can be authenticated with GitHub using an OAuth Token or a Fine-Grained Personal Access Token.\n\nTo authenticate, you can use any of the following methods:\n  • Start 'copilot' and run the '/login' command\n";
+		assert!(copilot_stderr(stderr).contains("copilot login"));
+		assert_eq!(copilot_stderr("boom"), "boom");
+	}
+
+	#[test]
+	fn copilot_models_come_from_help_config() {
+		let text = "Configuration Settings:\n\n  `model`: AI model to use for Copilot CLI, including custom and local models; can be changed with /model command or --model flag option. Refer to `copilot help providers`.\n    - \"claude-sonnet-5.5\"\n    - \"gpt-6.2-sol\"\n    - \"mai-code-2-flash\"\n\n  `contextTier`: context window tier.\n    - \"default\"\n";
+		let m = parse_copilot_models(text);
+		let ids: Vec<&str> = m.iter().map(|m| m.id.as_str()).collect();
+		assert_eq!(ids, vec!["", "claude-sonnet-5.5", "gpt-6.2-sol", "mai-code-2-flash"]);
+		assert_eq!(m[1].note, "Anthropic");
+	}
+
+	#[test]
+	fn copilot_usage_file() {
+		let v = json!({"tokenDetails": {"output": {"tokenCount": 68}}, "lastCallInputTokens": 15845, "lastCallOutputTokens": 5});
+		assert_eq!(copilot_usage(&v), (15845, 5));
 	}
 
 	#[test]

@@ -5,7 +5,7 @@
 //!   cargo build -p takeoff-app
 //!   TAKEOFF_BRIDGE_EXE=target/debug/takeoff-desk cargo test -p takeoff-agent --test channel_live -- --ignored --nocapture
 //!
-//! TAKEOFF_LIVE_CHANNEL=codex runs it on Codex; TAKEOFF_LIVE_MODEL picks the model.
+//! TAKEOFF_LIVE_CHANNEL=codex (or opencode, copilot) runs it there; TAKEOFF_LIVE_MODEL picks the model.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +53,7 @@ fn marks_squares_through_the_cli() {
 	let ch = match std::env::var("TAKEOFF_LIVE_CHANNEL").as_deref() {
 		Ok("codex") => Channel::Codex,
 		Ok("opencode") => Channel::OpenCode,
+		Ok("copilot") => Channel::Copilot,
 		_ => Channel::ClaudeCode,
 	};
 	let exe = channel::find_exe(ch).expect("CLI installed");
@@ -118,6 +119,7 @@ fn shell_and_overlay_through_the_cli() {
 	let ch = match std::env::var("TAKEOFF_LIVE_CHANNEL").as_deref() {
 		Ok("codex") => Channel::Codex,
 		Ok("opencode") => Channel::OpenCode,
+		Ok("copilot") => Channel::Copilot,
 		_ => Channel::ClaudeCode,
 	};
 	assert!(std::env::var_os("TAKEOFF_BRIDGE_EXE").is_some(), "set TAKEOFF_BRIDGE_EXE to a built takeoff-desk");
@@ -288,4 +290,19 @@ fn maps_a_small_set_through_the_cli() {
 	assert_eq!(map.find_sheet("A-501").map(|s| s.page), Some(2));
 	assert!(map.links.iter().any(|l| takeoff_core::docmap::page_of(&l.from) == Some(1) && takeoff_core::docmap::page_of(&l.to) == Some(2)), "the plan's callouts lead to the details: {:?}", map.links);
 	std::fs::remove_file(pdf).ok();
+}
+
+/// The installed CLI's status and model list (no model call).
+#[test]
+#[ignore]
+fn status_and_models() {
+	for ch in Channel::ALL {
+		let st = channel::status(ch);
+		println!("{ch:?}: {st:?}");
+		if let Some(exe) = st.exe.as_ref().filter(|_| !st.outdated) {
+			let models = channel::models(ch, exe);
+			println!("  models: {:?}", models.as_ref().map(|m| m.iter().map(|m| m.id.clone()).collect::<Vec<_>>()));
+			assert!(models.is_ok_and(|m| !m.is_empty()), "{ch:?}: no models");
+		}
+	}
 }

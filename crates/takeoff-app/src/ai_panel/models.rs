@@ -75,6 +75,7 @@ impl AiPanel {
 				Channel::ClaudeCode => (Color32::from_rgb(0xD9, 0x77, 0x57), i::SPARKLES, "your Claude plan"),
 				Channel::Codex => (Color32::from_rgb(0x10, 0xA3, 0x7F), i::BOT, "your ChatGPT plan"),
 				Channel::OpenCode => (Color32::from_rgb(0xD9, 0x9A, 0x06), i::KEYBOARD, "free models"),
+				Channel::Copilot => (Color32::from_rgb(0x6E, 0x40, 0xC9), i::GIT_COMPARE_ARROWS, "your GitHub Copilot plan"),
 			};
 			group_header(ui, p, i::KEY_ROUND, ch.name(), plan);
 			let info = self.channels[&ch].clone();
@@ -501,7 +502,7 @@ impl AiPanel {
 			}
 		}
 		ui.horizontal(|ui| {
-			widgets::hint(ui, p, "Use the Claude or ChatGPT plan you already pay for. Takeoff Desk runs Claude Code or Codex on this computer and hands it the drawing tools; usage counts against your plan's limits, not construction.live credits.");
+			widgets::hint(ui, p, "Use the Claude, ChatGPT or GitHub Copilot plan you already pay for. Takeoff Desk runs Claude Code, Codex or the GitHub Copilot CLI on this computer and hands it the drawing tools; usage counts against your plan's limits (Copilot: its premium requests), not construction.live credits.");
 		});
 		ui.horizontal(|ui| {
 			if ui.button(format!("{}  Check again", i::REFRESH_CW)).clicked() {
@@ -529,8 +530,8 @@ impl AiPanel {
 					Some(st) if st.exe.is_none() => {
 						ui.label(RichText::new(format!("{} Not installed", i::CIRCLE_ALERT)).color(p.text2));
 						if ch.needs_node() && !channel::npm_available() {
-							// Codex installs with npm, which comes with Node.js.
-							widgets::hint(ui, p, "Codex installs with npm, which comes with Node.js. Install Node.js first (the LTS version), then come back here.");
+							// Codex and Copilot install with npm, which comes with Node.js.
+							widgets::hint(ui, p, &format!("{} installs with npm, which comes with Node.js. Install Node.js first (the LTS version), then come back here.", ch.name()));
 							if ui.button(format!("{}  Get Node.js", i::EXTERNAL_LINK)).clicked() {
 								let _ = open::that("https://nodejs.org/en/download");
 								i.waiting = Some(Instant::now());
@@ -623,11 +624,34 @@ impl AiPanel {
 								}
 								return;
 							}
+							None if ch == Channel::Copilot => {
+								// Copilot can't be asked whether it is signed in (its own login
+								// lives in the keychain): offer the sign-in, and Test tells for sure.
+								ui.label(RichText::new(format!("{} Installed {version} · sign-in not checked", i::CIRCLE_CHECK)).color(p.success));
+								let exe = st.exe.clone().expect("installed");
+								ui.horizontal(|ui| {
+									widgets::hint(ui, p, "Not signed in yet?");
+									if ui.small_button(format!("{}  Sign in", i::LOG_IN)).on_hover_text("Opens a Terminal window; it takes you to your browser to sign in to GitHub").clicked() {
+										i.launch_error = channel::open_in_terminal(&channel::login_command_for(ch, &exe)).err();
+									}
+									ui.label(RichText::new(ch.login_command()).monospace().size(12.0));
+									if ui.small_button(i::COPY).on_hover_text("Copy").clicked() {
+										ui.ctx().copy_text(ch.login_command().to_string());
+									}
+								});
+								widgets::hint(ui, p, "Or start `copilot` and type /login. Then press Test on a model. Each message uses premium requests from your Copilot plan.");
+								if let Some(e) = &i.launch_error {
+									ui.label(RichText::new(format!("Couldn't open a terminal: {e}")).size(11.5).color(p.danger));
+								}
+							}
 							_ => {
 								// Done: stop the automatic re-checks.
 								i.waiting = None;
 								let who = st.account.clone().map(|a| format!(" · {a}")).unwrap_or_default();
 								ui.label(RichText::new(format!("{} Ready {version}{who}", i::CIRCLE_CHECK)).color(p.success));
+								if ch == Channel::Copilot {
+									widgets::hint(ui, p, "Each message uses premium requests from your GitHub Copilot plan.");
+								}
 							}
 						}
 						if let Some(e) = &st.error {
@@ -767,6 +791,8 @@ pub(super) fn provider_badge(model: &str) -> (Color32, &'static str) {
 		(Color32::from_rgb(0x10, 0xA3, 0x7F), i::BOT)
 	} else if model.starts_with("opencode:") {
 		(Color32::from_rgb(0xD9, 0x9A, 0x06), i::KEYBOARD)
+	} else if model.starts_with("copilot:") {
+		(Color32::from_rgb(0x6E, 0x40, 0xC9), i::GIT_COMPARE_ARROWS)
 	} else if model == "custom" {
 		(Color32::from_rgb(0xA7, 0x8B, 0xFA), i::SERVER)
 	} else {

@@ -11,7 +11,7 @@ Switch with **Page | Graph** at the right of the toolbar, *View → Graph view*,
 
 The AI builds the map the way it does a takeoff: by looking. It runs in the AI chat, on whatever
 model the chat uses: a construction.live cloud model, a model on this computer, your Claude Code,
-Codex or OpenCode account, or a custom endpoint.
+Codex, OpenCode or GitHub Copilot account, or a custom endpoint.
 
 1. In Graph view, type any **instructions** you have ("only the architectural and structural
    sheets", "sheet numbers are bottom-left on this set", "pay attention to the wall types").
@@ -100,7 +100,7 @@ the overview, the sheet index and which pages are not mapped yet. Given a page o
 gives that sheet's areas with their regions and the links both ways with their notes. Given a
 query, it searches. So "check the stair detail referenced on the first floor plan" goes straight
 to the right detail, instead of paging through the set. The same tools are served to Claude Code,
-Codex and OpenCode, and over the [MCP server](cli.md#mcp).
+Codex, OpenCode and GitHub Copilot, and over the [MCP server](cli.md#mcp).
 
 ## File
 

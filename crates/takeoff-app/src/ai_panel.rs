@@ -383,6 +383,7 @@ impl AiPanel {
 				Channel::ClaudeCode => Color32::from_rgb(0xD9, 0x77, 0x57),
 				Channel::Codex => Color32::from_rgb(0x22, 0xD3, 0xEE),
 				Channel::OpenCode => Color32::from_rgb(0xFB, 0xBF, 0x24),
+				Channel::Copilot => Color32::from_rgb(0xA7, 0x7B, 0xF3),
 			};
 			let state = if ch == Channel::OpenCode { if model.ends_with("-free") { "free" } else { "your key" } } else { "subscription" };
 			(label, color, state)

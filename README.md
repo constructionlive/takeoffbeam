@@ -42,7 +42,7 @@ These links always point at the newest version.
   - Drawing tools, plus a shell in one workspace folder you choose (or turn off). Overlays of
     SVG, images or HTML on the sheet. You review everything it adds.
   - Local models through llama.cpp, with a memory check before loading. Cloud models through
-    construction.live. Your own **Claude Code or Codex** subscription. Or any OpenAI-compatible
+    construction.live. Your own **Claude Code, Codex or GitHub Copilot** subscription. Or any OpenAI-compatible
     endpoint.
 - **For other tools:**
   - The `takeoff` CLI.

@@ -213,30 +213,39 @@ convention) and `takeoff eval run` (whole jobs on sheets with known answers). On
 sheets, Qwen3.8 27B put 18 of 18 boxes on target in its own convention; Gemma 3 4B put none. See
 [Evals](evals.md).
 
-## Your own Claude Code or Codex, or OpenCode's free models
+## Your own Claude Code, Codex or GitHub Copilot, or OpenCode's free models
 
-If you already pay for Claude or ChatGPT, *Models → Subscriptions* runs the agent on the Claude
-Code or Codex CLI installed on your computer, under the sign-in you already have. Takeoff Desk
+If you already pay for Claude, ChatGPT or GitHub Copilot, *Models → Subscriptions* runs the agent
+on the Claude Code, Codex or GitHub Copilot CLI installed on your computer, under the sign-in you already have. Takeoff Desk
 never sees or stores your credentials.
 
 - The CLI runs headless in your AI workspace folder, with its own shell and file tools (Claude
-  Code: Bash, Read, Write, Edit, Glob, Grep; Codex: its workspace-write sandbox). With the workspace
+  Code: Bash, Read, Write, Edit, Glob, Grep; Codex: its workspace-write sandbox; Copilot: its shell
+  and file edits, pre-approved). With the workspace
   turned off, it runs in an empty folder of ours with only the drawing tools. The drawing tools
   come from the app over a private local MCP bridge, so marks appear live and are undoable like any
   other.
 - Usage counts against your plan's limits, not construction.live credits.
 - Not installed or not signed in? *Subscriptions* has **Install** and **Sign in** buttons. Each
   opens a Terminal window that runs the installer or the sign-in, which continues in your browser.
-  The card updates by itself when it's done. Codex installs with npm, so it needs
+  The card updates by itself when it's done. Codex and Copilot install with npm, so they need
   [Node.js](https://nodejs.org) first; the card says so and links to it.
+- **GitHub Copilot** (`npm install -g @github/copilot`) runs on your Copilot plan: each message
+  uses premium requests. Sign in once with `copilot login` (or start `copilot` and type `/login`);
+  a GitHub CLI sign-in (`gh auth login`) works too. Copilot can't be asked ahead whether it is
+  signed in, so the card offers the sign-in and **Test** tells for sure. Its models are the ones
+  `--model` takes; which of them your plan allows shows up when you test one, and *Default* lets
+  Copilot pick (Auto). Our drawing tools are added for each run only: your `~/.copilot` settings
+  are never changed.
 - **OpenCode** is the free option. Its free models include **DeepSeek V4.1 Flash**, which can read
   drawings, and no account is needed. Models you've added to OpenCode with your own provider keys
   show up too. Only models that can see images and call tools are listed. Two catches: OpenCode's
   free tier only runs with OpenCode's own setup, including its shell, so it **needs the AI
   workspace turned on** and works inside that folder. And the free list changes as OpenCode
   rotates models.
-- Needs **Claude Code 2.1.40** or newer, **Codex 0.140.0** or newer, or **OpenCode 1.18.33** or newer. With an older one,
-  *Subscriptions* says so and offers **Update** (`claude update`, or npm for Codex). Turns don't
+- Needs **Claude Code 2.1.40** or newer, **Codex 0.140.0** or newer, **OpenCode 1.18.33** or newer, or
+  **GitHub Copilot CLI 1.0.116** or newer. With an older one, *Subscriptions* says so and offers
+  **Update** (`claude update`, or npm for Codex and Copilot). Turns don't
   start until it's updated.
 - Codex is found even when it only ships inside the ChatGPT desktop app. Sign in once with
   `codex login`.
@@ -244,4 +253,4 @@ never sees or stores your credentials.
   construction.live model or a loaded local model.
 
 > Takeoff Desk never handles OAuth tokens or credentials. It launches the unmodified Claude
-> Code or Codex that you signed in to yourself, and gives it the drawing tools over MCP.
+> Code, Codex or Copilot CLI that you signed in to yourself, and gives it the drawing tools over MCP.
