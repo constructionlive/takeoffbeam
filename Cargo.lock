@@ -4501,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "takeoff-agent"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "base64 0.22.1",
  "calamine",
@@ -4524,7 +4524,7 @@ dependencies = [
 
 [[package]]
 name = "takeoff-app"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "arboard",
  "crossbeam-channel",
@@ -4555,7 +4555,7 @@ dependencies = [
 
 [[package]]
 name = "takeoff-cli"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -4570,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "takeoff-cloud"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "dirs",
  "keyring",
@@ -4583,7 +4583,7 @@ dependencies = [
 
 [[package]]
 name = "takeoff-core"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "calamine",
  "fs4",
@@ -4595,7 +4595,7 @@ dependencies = [
 
 [[package]]
 name = "takeoff-models"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "dirs",
  "libc",
@@ -4609,7 +4609,7 @@ dependencies = [
 
 [[package]]
 name = "takeoff-pdf"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "ab_glyph",
  "flate2",
