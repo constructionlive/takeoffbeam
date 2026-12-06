@@ -1,5 +1,6 @@
 //! App preferences, persisted as JSON in the OS config dir.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,10 @@ pub struct Settings {
 	pub map_links: bool,
 	/// Single page, continuous, two-page spreads (View → Page layout).
 	pub page_layout: crate::layout::PageLayout,
+	/// Model picker sections the person opened or closed, by group ("local",
+	/// "cloud", "claude", …) → collapsed. Groups not listed follow the default:
+	/// only the one holding the chosen model is open.
+	pub model_groups: BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
@@ -83,6 +88,7 @@ impl Default for Settings {
 			follow_agent: false,
 			map_links: true,
 			page_layout: Default::default(),
+			model_groups: BTreeMap::new(),
 		}
 	}
 }

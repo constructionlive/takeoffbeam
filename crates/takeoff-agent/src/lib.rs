@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-pub use agent::{start_turn, MAX_STEPS};
+pub use agent::{start_turn, MAX_STEPS, STOPPED};
 pub use session::{ChatSession, ExternalThread, Role, TranscriptEntry, UserImage, ViewAttachment};
 
 /// Which model to talk to.
@@ -86,6 +86,12 @@ impl TurnHandle {
 	}
 	pub fn is_cancelled(&self) -> bool {
 		self.cancel.load(Ordering::Relaxed)
+	}
+	/// A turn fed by hand (tests): send its events on the returned sender.
+	#[doc(hidden)]
+	pub fn debug() -> (crossbeam_channel::Sender<AgentEvent>, Self) {
+		let (tx, rx) = crossbeam_channel::unbounded();
+		(tx, Self { events: rx, cancel: Arc::default() })
 	}
 }
 

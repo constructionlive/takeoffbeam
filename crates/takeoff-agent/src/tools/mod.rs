@@ -398,10 +398,21 @@ pub(crate) fn drop_filler(args: Value) -> Value {
 /// Run one tool. A panic in it (a bug met on an odd drawing or reply) comes
 /// back as the tool's error, so the turn carries on and the thread lives.
 pub fn call(ctx: &mut ToolCtx, name: &str, args: Value) -> Result<ToolOutput, String> {
-	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(ctx, name, args))).unwrap_or_else(|why| {
+	// Model calls the tool makes (vision sweeps) stop with the turn's Stop.
+	let outer = crate::llm::thread_cancel();
+	if ctx.cancel.is_some() {
+		crate::llm::set_thread_cancel(ctx.cancel.clone());
+	}
+	let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(ctx, name, args))).unwrap_or_else(|why| {
 		let why = why.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| why.downcast_ref::<String>().cloned()).unwrap_or_default();
 		Err(format!("{name} hit an internal error ({why}). Try another way; tell the estimator if it keeps happening."))
-	})
+	});
+	crate::llm::set_thread_cancel(outer);
+	if ctx.cancelled() {
+		// Whatever it was doing, the estimator stopped it; what it already changed stays.
+		return Err("cancelled".into());
+	}
+	out
 }
 
 fn dispatch(ctx: &mut ToolCtx, name: &str, args: Value) -> Result<ToolOutput, String> {

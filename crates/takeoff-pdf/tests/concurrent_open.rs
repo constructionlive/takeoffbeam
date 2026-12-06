@@ -61,7 +61,10 @@ fn check(src: &Path, dir: &Path, tag: &str) {
 		})
 		.collect();
 	for round in 0..5 {
-		let threads: Vec<_> = copies.iter().cloned().map(|p| std::thread::spawn(move || work(p))).collect();
+		let threads: Vec<_> = copies.iter().map(|p| {
+			let p = p.clone();
+			std::thread::spawn(move || work(p))
+		}).collect();
 		for t in threads {
 			t.join().unwrap().unwrap_or_else(|e| panic!("{tag} round {round}: {e}"));
 		}

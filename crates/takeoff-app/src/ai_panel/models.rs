@@ -1,12 +1,18 @@
 //! Choosing a model: the header's model menu and the Models window with its
 //! local, download, cloud, subscription and custom-endpoint tabs.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 impl AiPanel {
 	/// The model picker's dropdown: every model you can switch to right now,
 	/// grouped by where it runs, plus the Models window for setting more up.
-	pub(super) fn model_menu(&mut self, ui: &mut egui::Ui, settings: &mut Settings, p: &Palette) {
+	/// `anchor` is the picker button: the list scrolls within the window space
+	/// above or below it. Sections fold (remembered in settings); Up/Down/Enter
+	/// move through the open sections' models.
+	pub(super) fn model_menu(&mut self, ui: &mut egui::Ui, settings: &mut Settings, p: &Palette, anchor: egui::Rect) {
+		crate::theme::menu_rows(ui);
 		ui.set_min_width(360.0);
 		ui.spacing_mut().item_spacing.y = 2.0;
 		if self.channels.values().any(|i| {
@@ -15,105 +21,183 @@ impl AiPanel {
 		}) {
 			self.refresh_channels(ui.ctx());
 		}
+		let ctx = ui.ctx().clone();
+		let mid = egui::Id::new("ai_model_menu");
+		// Opened this frame (not drawn last frame): show the chosen model.
+		let pass = ctx.cumulative_pass_nr();
+		let last_pass: Option<u64> = ctx.data(|d| d.get_temp(mid.with("pass")));
+		let just_opened = last_pass.is_none_or(|l| l + 1 < pass);
+		ctx.data_mut(|d| d.insert_temp(mid.with("pass"), pass));
+		if just_opened {
+			ctx.data_mut(|d| d.remove::<String>(mid.with("focus")));
+			if expand_selected_on_open(&mut settings.model_groups, &settings.model) {
+				settings.save();
+			}
+		}
+		// Keyboard: move through the rows that were visible last frame.
+		let (down, up, enter) = ui.input_mut(|i| {
+			(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+		});
+		let last_nav: Vec<String> = ctx.data(|d| d.get_temp(mid.with("nav"))).unwrap_or_default();
+		let mut focus: Option<String> = ctx.data(|d| d.get_temp(mid.with("focus")));
+		let moved = down || up;
+		if moved {
+			focus = nav_step(&last_nav, focus.as_deref().or(Some(settings.model.as_str())), down).or(focus);
+			ctx.data_mut(|d| match &focus {
+				Some(f) => {
+					d.insert_temp(mid.with("focus"), f.clone());
+				}
+				None => d.remove::<String>(mid.with("focus")),
+			});
+		}
 		let mut chosen: Option<String> = None;
+		if enter {
+			chosen = focus.clone().filter(|f| last_nav.contains(f));
+		}
 		let mut setup: Option<usize> = None;
+		let mut nav: Vec<String> = vec![];
+		let mut toggle: Option<String> = None;
 		let vision: Vec<_> = self.installed.iter().filter(|m| m.vision).cloned().collect();
 		let cache = Self::cache(settings);
 
-		group_header(ui, p, i::HARD_DRIVE, "On this computer", "private · free");
-		if vision.is_empty() {
-			if action_row(ui, p, i::DOWNLOAD, "Get a local model", "Runs offline; your drawings never leave this machine").clicked() {
-				setup = Some(1);
-			}
-		}
-		for m in vision {
-			let id = format!("local:{}", m.id);
-			let fit = self.fits.entry(m.id.clone()).or_insert_with(|| takeoff_models::fit_for(&m, settings.context_tokens, cache)).clone();
-			let sub = format!("{:.1} GB · {}", m.size_bytes as f64 / (1u64 << 30) as f64, match fit.verdict {
-				Verdict::Fits => "fits in memory",
-				Verdict::Tight => "tight on memory",
-				Verdict::TooBig => "not enough memory",
-			});
-			if model_row(ui, p, (Color32::from_rgb(0x10, 0xB9, 0x81), i::CPU), &m.label, &sub, settings.model == id, fit.verdict != Verdict::TooBig).clicked() {
-				chosen = Some(id);
-			}
-		}
-
-		ui.add_space(4.0);
-		// Access granted on construction.live shows up as soon as the picker opens.
-		self.refresh_cloud_if_older(settings, CLOUD_REFRESH_ON_OPEN);
-		let refresh = self.cloud.is_some() && self.cloud_refreshing();
-		if cloud_header(ui, p, refresh, self.cloud.is_some()) {
-			self.refresh_cloud(Self::cloud_cfg(settings));
-		}
-		if self.cloud.is_some() && !self.cloud_models.is_empty() {
-			for m in self.cloud_models.clone() {
-				let id = format!("cloud:{}", m.id);
-				let sub = format!("{}K context · {}", m.context_tokens / 1000, if m.vision { "sees drawings" } else { "text only: can't see drawings" });
-				if model_row(ui, p, (p.accent_fill, i::CLOUD), &m.name, &sub, settings.model == id, true).clicked() {
+		// The list gets the room above or below the button, less the footer.
+		let screen = ctx.content_rect();
+		let room = (screen.bottom() - anchor.bottom()).max(anchor.top() - screen.top());
+		let max_h = (room - MENU_FOOTER_H - 28.0).max(140.0);
+		ScrollArea::vertical().id_salt(mid.with("scroll")).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+			// One model row, wired into keyboard focus and scroll-into-view.
+			let mut row = |ui: &mut egui::Ui, nav: &mut Vec<String>, badge: (Color32, &str), id: String, title: &str, sub: &str, enabled: bool| {
+				let selected = settings.model == id;
+				let focused = focus.as_deref() == Some(id.as_str());
+				let r = model_row(ui, p, badge, title, sub, selected, enabled, focused);
+				if (focused && moved) || (selected && just_opened && focus.is_none()) {
+					r.scroll_to_me(Some(egui::Align::Center));
+				}
+				if enabled {
+					nav.push(id.clone());
+				}
+				if r.clicked() {
 					chosen = Some(id);
 				}
+			};
+
+			let collapsed = group_collapsed(&settings.model_groups, "local", &settings.model);
+			if section_header(ui, p, i::HARD_DRIVE, "On this computer", "private · free", collapsed, None).0 {
+				toggle = Some("local".into());
 			}
-		} else if self.cloud.is_some() && (refresh || self.cloud_fetched.is_none()) {
-			ui.horizontal(|ui| {
-				ui.add_space(10.0);
-				ui.spinner();
-				widgets::hint(ui, p, "Loading your models…");
-			});
-		} else if self.cloud.is_some() {
-			let sub = self.cloud_error.clone().map(|e| short(&e, 70)).unwrap_or_else(|| "Ask your admin to give you access, then refresh".into());
-			if action_row(ui, p, i::REFRESH_CW, "No models on this account yet", &sub).clicked() {
+			if !collapsed {
+				if vision.is_empty() && action_row(ui, p, i::DOWNLOAD, "Get a local model", "Runs offline; your drawings never leave this machine").clicked() {
+					setup = Some(1);
+				}
+				for m in &vision {
+					let fit = self.fits.entry(m.id.clone()).or_insert_with(|| takeoff_models::fit_for(m, settings.context_tokens, cache)).clone();
+					let sub = format!(
+						"{:.1} GB · {}",
+						m.size_bytes as f64 / (1u64 << 30) as f64,
+						match fit.verdict {
+							Verdict::Fits => "fits in memory",
+							Verdict::Tight => "tight on memory",
+							Verdict::TooBig => "not enough memory",
+						}
+					);
+					row(ui, &mut nav, (Color32::from_rgb(0x10, 0xB9, 0x81), i::CPU), format!("local:{}", m.id), &m.label, &sub, fit.verdict != Verdict::TooBig);
+				}
+			}
+
+			ui.add_space(4.0);
+			// Access granted on construction.live shows up as soon as the picker opens.
+			self.refresh_cloud_if_older(settings, CLOUD_REFRESH_ON_OPEN);
+			let refresh = self.cloud.is_some() && self.cloud_refreshing();
+			let collapsed = group_collapsed(&settings.model_groups, "cloud", &settings.model);
+			let (toggled, refresh_clicked) = section_header(ui, p, i::CLOUD, "construction.live", "uses your credits", collapsed, self.cloud.is_some().then_some(refresh));
+			if toggled {
+				toggle = Some("cloud".into());
+			}
+			if refresh_clicked {
 				self.refresh_cloud(Self::cloud_cfg(settings));
 			}
-		} else if action_row(ui, p, i::LOG_IN, "Sign in to construction.live", "Gemini, Claude, GPT and more on your account").clicked() {
-			setup = Some(2);
-		}
-
-		for ch in Channel::ALL {
-			ui.add_space(4.0);
-			let (color, glyph, plan) = match ch {
-				Channel::ClaudeCode => (Color32::from_rgb(0xD9, 0x77, 0x57), i::SPARKLES, "your Claude plan"),
-				Channel::Codex => (Color32::from_rgb(0x10, 0xA3, 0x7F), i::BOT, "your ChatGPT plan"),
-				Channel::OpenCode => (Color32::from_rgb(0xD9, 0x9A, 0x06), i::KEYBOARD, "free models"),
-				Channel::Copilot => (Color32::from_rgb(0x6E, 0x40, 0xC9), i::GIT_COMPARE_ARROWS, "your GitHub Copilot plan"),
-			};
-			group_header(ui, p, i::KEY_ROUND, ch.name(), plan);
-			let info = self.channels[&ch].clone();
-			let inf = info.lock();
-			match (&inf.status, &inf.models) {
-				(None, _) | (Some(_), None) if inf.loading => {
-					ui.horizontal(|ui| {
-						ui.add_space(10.0);
-						ui.spinner();
-						widgets::hint(ui, p, "Checking…");
-					});
+			if collapsed {
+			} else if self.cloud.is_some() && !self.cloud_models.is_empty() {
+				for m in self.cloud_models.clone() {
+					let sub = format!("{}K context · {}", m.context_tokens / 1000, if m.vision { "sees drawings" } else { "text only: can't see drawings" });
+					row(ui, &mut nav, (p.accent_fill, i::CLOUD), format!("cloud:{}", m.id), &m.name, &sub, true);
 				}
-				(Some(st), Some(Ok(models))) if st.exe.is_some() && st.signed_in != Some(false) && !st.outdated => {
-					let account = st.account.clone().unwrap_or_default();
-					for m in models {
-						let id = format!("{}:{}", ch.key(), m.id);
-						let sub = if m.note.is_empty() { account.clone() } else if account.is_empty() { m.note.clone() } else { format!("{} · {account}", m.note) };
-						if model_row(ui, p, (color, glyph), &m.label, &sub, settings.model == id, true).clicked() {
-							chosen = Some(id);
+			} else if self.cloud.is_some() && (refresh || self.cloud_fetched.is_none()) {
+				ui.horizontal(|ui| {
+					ui.add_space(10.0);
+					crate::widgets::loading_dots(ui, 4.5);
+					widgets::hint(ui, p, "Loading your models…");
+				});
+			} else if self.cloud.is_some() {
+				let sub = self.cloud_error.clone().map(|e| short(&e, 70)).unwrap_or_else(|| "Ask your admin to give you access, then refresh".into());
+				if action_row(ui, p, i::REFRESH_CW, "No models on this account yet", &sub).clicked() {
+					self.refresh_cloud(Self::cloud_cfg(settings));
+				}
+			} else if action_row(ui, p, i::LOG_IN, "Sign in to construction.live", "Gemini, Claude, GPT and more on your account").clicked() {
+				setup = Some(2);
+			}
+
+			for ch in Channel::ALL {
+				ui.add_space(4.0);
+				let (color, glyph, plan) = match ch {
+					Channel::ClaudeCode => (Color32::from_rgb(0xD9, 0x77, 0x57), i::SPARKLES, "your Claude plan"),
+					Channel::Codex => (Color32::from_rgb(0x10, 0xA3, 0x7F), i::BOT, "your ChatGPT plan"),
+					Channel::OpenCode => (Color32::from_rgb(0xD9, 0x9A, 0x06), i::KEYBOARD, "free models"),
+					Channel::Copilot => (Color32::from_rgb(0x6E, 0x40, 0xC9), i::GIT_COMPARE_ARROWS, "your GitHub Copilot plan"),
+				};
+				let collapsed = group_collapsed(&settings.model_groups, ch.key(), &settings.model);
+				if section_header(ui, p, i::KEY_ROUND, ch.name(), plan, collapsed, None).0 {
+					toggle = Some(ch.key().into());
+				}
+				if collapsed {
+					continue;
+				}
+				let info = self.channels[&ch].clone();
+				let inf = info.lock();
+				match (&inf.status, &inf.models) {
+					(None, _) | (Some(_), None) if inf.loading => {
+						ui.horizontal(|ui| {
+							ui.add_space(10.0);
+							crate::widgets::loading_dots(ui, 4.5);
+							widgets::hint(ui, p, "Checking…");
+						});
+					}
+					(Some(st), Some(Ok(models))) if st.exe.is_some() && st.signed_in != Some(false) && !st.outdated => {
+						let account = st.account.clone().unwrap_or_default();
+						for m in models {
+							let sub = if m.note.is_empty() {
+								account.clone()
+							} else if account.is_empty() {
+								m.note.clone()
+							} else {
+								format!("{} · {account}", m.note)
+							};
+							row(ui, &mut nav, (color, glyph), format!("{}:{}", ch.key(), m.id), &m.label, &sub, true);
 						}
 					}
-				}
-				(Some(st), _) => {
-					let (title, sub) = if st.exe.is_none() {
-						(format!("Install {}", ch.name()), format!("Then use {plan} here"))
-					} else if st.outdated {
-						(format!("Update {}", ch.name()), format!("{} is too old (needs {} or newer)", st.version.clone().unwrap_or_default(), ch.min_version()))
-					} else if st.signed_in == Some(false) {
-						(format!("Sign in to {}", ch.name()), "Takes a minute — we'll show you how".to_string())
-					} else {
-						("Couldn't list models".to_string(), "See details".to_string())
-					};
-					if action_row(ui, p, glyph, &title, &sub).clicked() {
-						setup = Some(3);
+					(Some(st), _) => {
+						let (title, sub) = if st.exe.is_none() {
+							(format!("Install {}", ch.name()), format!("Then use {plan} here"))
+						} else if st.outdated {
+							(format!("Update {}", ch.name()), format!("{} is too old (needs {} or newer)", st.version.clone().unwrap_or_default(), ch.min_version()))
+						} else if st.signed_in == Some(false) {
+							(format!("Sign in to {}", ch.name()), "Takes a minute — we'll show you how".to_string())
+						} else {
+							("Couldn't list models".to_string(), "See details".to_string())
+						};
+						if action_row(ui, p, glyph, &title, &sub).clicked() {
+							setup = Some(3);
+						}
 					}
+					_ => {}
 				}
-				_ => {}
 			}
+			ui.add_space(2.0);
+		});
+		ctx.data_mut(|d| d.insert_temp(mid.with("nav"), nav));
+		if let Some(g) = toggle {
+			toggle_group(&mut settings.model_groups, &g, &settings.model);
+			settings.save();
 		}
 		ui.add_space(6.0);
 		ui.separator();
@@ -377,7 +461,7 @@ impl AiPanel {
 							ui.label("Approve this device in your browser. Your code:");
 							ui.label(RichText::new(&code.user_code).font(theme::bold(28.0)).color(p.accent));
 							ui.horizontal(|ui| {
-								ui.spinner();
+								crate::widgets::loading_dots(ui, 4.5);
 								widgets::hint(ui, p, "Waiting for approval…");
 								if ui.link("Open the page again").clicked() {
 									let _ = open::that(&code.verify_url);
@@ -425,7 +509,7 @@ impl AiPanel {
 					widgets::section_label(ui, p, "Models on your account");
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 						if self.cloud_refreshing() {
-							ui.spinner();
+							crate::widgets::loading_dots(ui, 4.5);
 						} else if ui.button(format!("{}  Refresh", i::REFRESH_CW)).on_hover_text("Check construction.live for models you were just given access to").clicked() {
 							self.refresh_cloud(Self::cloud_cfg(settings));
 						}
@@ -522,7 +606,7 @@ impl AiPanel {
 				match &st {
 					None => {
 						ui.horizontal(|ui| {
-							ui.spinner();
+							crate::widgets::loading_dots(ui, 4.5);
 							widgets::hint(ui, p, &format!("Looking for {}…", ch.name()));
 						});
 						return;
@@ -543,7 +627,7 @@ impl AiPanel {
 									i.waiting = Some(Instant::now());
 								}
 								if i.waiting.is_some() {
-									ui.spinner();
+									crate::widgets::loading_dots(ui, 4.5);
 									widgets::hint(ui, p, "Finish in the Terminal window; this updates by itself.");
 								}
 							});
@@ -567,7 +651,7 @@ impl AiPanel {
 						ui.horizontal(|ui| {
 							match &i.update {
 								Some(None) => {
-									ui.spinner();
+									crate::widgets::loading_dots(ui, 4.5);
 									widgets::hint(ui, p, &format!("Updating {}…", ch.name()));
 								}
 								_ => {
@@ -608,7 +692,7 @@ impl AiPanel {
 										i.waiting = Some(Instant::now());
 									}
 									if i.waiting.is_some() {
-										ui.spinner();
+										crate::widgets::loading_dots(ui, 4.5);
 										widgets::hint(ui, p, "Finish signing in; this updates by itself.");
 									}
 								});
@@ -669,7 +753,7 @@ impl AiPanel {
 					}
 					None => {
 						ui.horizontal(|ui| {
-							ui.spinner();
+							crate::widgets::loading_dots(ui, 4.5);
 							widgets::hint(ui, p, "Loading models…");
 						});
 						vec![]
@@ -694,7 +778,7 @@ impl AiPanel {
 							}
 							match i.tests.get(&m.id) {
 								Some(None) => {
-									ui.spinner();
+									crate::widgets::loading_dots(ui, 4.5);
 								}
 								Some(Some(Ok(t))) => {
 									ui.label(RichText::new(format!("{} {t}", i::CIRCLE_CHECK)).size(11.5).color(p.success));
@@ -800,51 +884,113 @@ pub(super) fn provider_badge(model: &str) -> (Color32, &'static str) {
 	}
 }
 
-pub(super) fn group_header(ui: &mut egui::Ui, p: &Palette, icon: &str, title: &str, note: &str) {
-	ui.horizontal(|ui| {
-		ui.add_space(6.0);
-		ui.label(RichText::new(icon).font(theme::icon_font(11.0)).color(p.muted));
-		ui.label(RichText::new(title.to_uppercase()).font(theme::semibold(10.5)).color(p.muted).extra_letter_spacing(0.6));
-		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-			ui.add_space(6.0);
-			ui.label(RichText::new(note).size(11.0).color(p.muted));
-		});
-	});
+/// Height of what sits under the model list's scroll area (separator and
+/// "Manage models…"), so the whole menu fits in the window.
+const MENU_FOOTER_H: f32 = 56.0;
+
+/// The picker section a model id belongs to: "local", "cloud", "claude", …
+/// (None for the custom endpoint, which has no section).
+pub(super) fn model_group(model: &str) -> Option<&str> {
+	model.split_once(':').map(|(g, _)| g)
 }
 
-/// The construction.live group header, with a refresh button when signed in.
-/// Returns true when refresh was clicked.
-pub(super) fn cloud_header(ui: &mut egui::Ui, p: &Palette, refreshing: bool, signed_in: bool) -> bool {
-	let mut clicked = false;
-	ui.horizontal(|ui| {
-		ui.add_space(6.0);
-		ui.label(RichText::new(i::CLOUD).font(theme::icon_font(11.0)).color(p.muted));
-		ui.label(RichText::new("CONSTRUCTION.LIVE").font(theme::semibold(10.5)).color(p.muted).extra_letter_spacing(0.6));
-		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-			ui.add_space(6.0);
-			if signed_in {
-				if refreshing {
-					ui.add(egui::Spinner::new().size(12.0));
-				} else {
-					let r = ui.add(egui::Button::new(RichText::new(i::REFRESH_CW).font(theme::icon_font(12.0)).color(p.muted)).frame(false));
-					clicked = r.on_hover_text("Refresh: check for models you were just given access to").clicked();
-				}
-			}
-			ui.label(RichText::new("uses your credits").size(11.0).color(p.muted));
-		});
-	});
-	clicked
+/// Is a picker section folded? What the person chose wins; otherwise only the
+/// section holding the chosen model is open (all open when none is chosen).
+pub(super) fn group_collapsed(saved: &BTreeMap<String, bool>, group: &str, selected: &str) -> bool {
+	if let Some(&c) = saved.get(group) {
+		return c;
+	}
+	model_group(selected).is_some_and(|g| g != group)
+}
+
+/// Fold or unfold a section and remember it.
+pub(super) fn toggle_group(saved: &mut BTreeMap<String, bool>, group: &str, selected: &str) {
+	let c = group_collapsed(saved, group, selected);
+	saved.insert(group.to_string(), !c);
+}
+
+/// When the picker opens, the chosen model's section is open so the model
+/// shows. True when that changed what is saved.
+pub(super) fn expand_selected_on_open(saved: &mut BTreeMap<String, bool>, selected: &str) -> bool {
+	match model_group(selected) {
+		Some(g) if saved.get(g) == Some(&true) => {
+			saved.insert(g.to_string(), false);
+			true
+		}
+		_ => false,
+	}
+}
+
+/// The next (or previous) visible model for keyboard navigation, from
+/// `from` (the focused or chosen model). Wraps around; None when empty.
+pub(super) fn nav_step(nav: &[String], from: Option<&str>, down: bool) -> Option<String> {
+	if nav.is_empty() {
+		return None;
+	}
+	let n = nav.len();
+	let i = match from.and_then(|f| nav.iter().position(|x| x == f)) {
+		Some(i) if down => (i + 1) % n,
+		Some(i) => (i + n - 1) % n,
+		None if down => 0,
+		None => n - 1,
+	};
+	Some(nav[i].clone())
+}
+
+/// A picker section header: chevron, icon, title and note. Click it to fold
+/// or unfold the section. `refresh` (construction.live) adds a refresh button,
+/// or a spinner while refreshing, that doesn't fold the section.
+/// Returns (fold toggled, refresh clicked).
+pub(super) fn section_header(ui: &mut egui::Ui, p: &Palette, icon: &str, title: &str, note: &str, collapsed: bool, refresh: Option<bool>) -> (bool, bool) {
+	let w = ui.available_width();
+	let (rect, bg) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::click());
+	let a11y = format!("{} {title}", if collapsed { "Show" } else { "Hide" });
+	bg.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &a11y));
+	let mut refresh_clicked = false;
+	let mut right = rect.right() - 6.0;
+	if let Some(refreshing) = refresh {
+		let b = egui::Rect::from_center_size(egui::pos2(right - 9.0, rect.center().y), egui::vec2(18.0, 18.0));
+		if refreshing {
+			ui.put(b, |ui: &mut egui::Ui| crate::widgets::loading_dots(ui, 3.6));
+		} else {
+			let r = ui.put(b, egui::Button::new(RichText::new(i::REFRESH_CW).font(theme::icon_font(12.0)).color(p.muted)).frame(false));
+			refresh_clicked = r.on_hover_text("Refresh: check for models you were just given access to").clicked();
+		}
+		right = b.left() - 4.0;
+	}
+	let painter = ui.painter();
+	if bg.hovered() {
+		painter.rect_filled(rect, 4.0, p.hover);
+		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+	}
+	let y = rect.center().y;
+	painter.text(egui::pos2(rect.left() + 12.0, y), egui::Align2::CENTER_CENTER, if collapsed { i::CHEVRON_RIGHT } else { i::CHEVRON_DOWN }, theme::icon_font(11.0), p.muted);
+	painter.text(egui::pos2(rect.left() + 27.0, y), egui::Align2::CENTER_CENTER, icon, theme::icon_font(11.0), p.muted);
+	let t = egui::WidgetText::from(RichText::new(title.to_uppercase()).font(theme::semibold(10.5)).color(p.muted).extra_letter_spacing(0.6)).into_galley(
+		ui,
+		Some(egui::TextWrapMode::Extend),
+		f32::INFINITY,
+		egui::FontSelection::Default,
+	);
+	painter.galley(egui::pos2(rect.left() + 37.0, y - t.size().y / 2.0), t, p.muted);
+	painter.text(egui::pos2(right, y), egui::Align2::RIGHT_CENTER, note, egui::FontId::proportional(11.0), p.muted);
+	(bg.clicked() && !refresh_clicked, refresh_clicked)
 }
 
 /// One choice: badge, title, one-line description, check when selected.
-pub(super) fn model_row(ui: &mut egui::Ui, p: &Palette, badge: (Color32, &str), title: &str, sub: &str, selected: bool, enabled: bool) -> egui::Response {
+/// `focused`: the keyboard is on it (Up/Down in the picker).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn model_row(ui: &mut egui::Ui, p: &Palette, badge: (Color32, &str), title: &str, sub: &str, selected: bool, enabled: bool, focused: bool) -> egui::Response {
 	let w = ui.available_width();
 	let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 44.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
 	let painter = ui.painter();
 	if selected {
 		painter.rect_filled(rect, 6.0, if p.dark { Color32::from_rgb(0x2A, 0x1E, 0x18) } else { Color32::from_rgb(0xFD, 0xEE, 0xE7) });
-	} else if r.hovered() && enabled {
+	} else if (r.hovered() || focused) && enabled {
 		painter.rect_filled(rect, 6.0, p.hover);
+	}
+	if focused && enabled {
+		painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
 	}
 	let alpha = if enabled { 1.0 } else { 0.45 };
 	let fade = |c: Color32| c.gamma_multiply(alpha);
@@ -883,4 +1029,72 @@ pub(super) fn action_row(ui: &mut egui::Ui, p: &Palette, icon: &str, title: &str
 	painter.text(egui::pos2(x, rect.top() + 23.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(11.5), p.text2);
 	painter.text(rect.right_center() - egui::vec2(16.0, 0.0), egui::Align2::CENTER_CENTER, i::CHEVRON_RIGHT, theme::icon_font(13.0), p.muted);
 	r
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn saved(pairs: &[(&str, bool)]) -> BTreeMap<String, bool> {
+		pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+	}
+
+	#[test]
+	fn only_the_chosen_models_section_is_open_by_default() {
+		let none = BTreeMap::new();
+		assert_eq!(model_group("claude:sonnet"), Some("claude"));
+		assert_eq!(model_group("local:qwen:7b"), Some("local"));
+		assert_eq!(model_group("custom"), None);
+		assert!(!group_collapsed(&none, "claude", "claude:sonnet"));
+		assert!(group_collapsed(&none, "local", "claude:sonnet"));
+		assert!(group_collapsed(&none, "copilot", "claude:sonnet"));
+		// Nothing chosen (or the custom endpoint): everything open.
+		assert!(!group_collapsed(&none, "local", ""));
+		assert!(!group_collapsed(&none, "copilot", "custom"));
+	}
+
+	#[test]
+	fn folding_is_remembered_and_wins_over_the_default() {
+		let mut s = BTreeMap::new();
+		toggle_group(&mut s, "local", "claude:sonnet");
+		assert_eq!(s, saved(&[("local", false)]));
+		assert!(!group_collapsed(&s, "local", "claude:sonnet"));
+		toggle_group(&mut s, "claude", "claude:sonnet");
+		assert!(group_collapsed(&s, "claude", "claude:sonnet"));
+		toggle_group(&mut s, "claude", "claude:sonnet");
+		assert!(!group_collapsed(&s, "claude", "claude:sonnet"));
+	}
+
+	#[test]
+	fn opening_the_picker_unfolds_the_chosen_models_section() {
+		let mut s = saved(&[("claude", true), ("codex", true)]);
+		assert!(expand_selected_on_open(&mut s, "claude:sonnet"));
+		assert_eq!(s, saved(&[("claude", false), ("codex", true)]));
+		assert!(!expand_selected_on_open(&mut s, "claude:sonnet"));
+		assert!(!expand_selected_on_open(&mut s, "custom"));
+		assert!(!expand_selected_on_open(&mut s, ""));
+	}
+
+	#[test]
+	fn folded_sections_survive_a_restart() {
+		let mut st = Settings::default();
+		toggle_group(&mut st.model_groups, "copilot", "");
+		let back: Settings = serde_json::from_slice(&serde_json::to_vec(&st).unwrap()).unwrap();
+		assert_eq!(back.model_groups, saved(&[("copilot", true)]));
+		// Settings saved before sections could fold still load.
+		let old: Settings = serde_json::from_str(r#"{"model":"codex:gpt"}"#).unwrap();
+		assert!(old.model_groups.is_empty());
+	}
+
+	#[test]
+	fn arrow_keys_walk_the_visible_models_and_wrap() {
+		let nav: Vec<String> = ["local:a", "claude:b", "claude:c"].map(String::from).to_vec();
+		assert_eq!(nav_step(&nav, Some("local:a"), true).as_deref(), Some("claude:b"));
+		assert_eq!(nav_step(&nav, Some("claude:c"), true).as_deref(), Some("local:a"));
+		assert_eq!(nav_step(&nav, Some("local:a"), false).as_deref(), Some("claude:c"));
+		// From a model in a folded section (not in the list): start at an end.
+		assert_eq!(nav_step(&nav, Some("codex:x"), true).as_deref(), Some("local:a"));
+		assert_eq!(nav_step(&nav, None, false).as_deref(), Some("claude:c"));
+		assert_eq!(nav_step(&[], Some("local:a"), true), None);
+	}
 }

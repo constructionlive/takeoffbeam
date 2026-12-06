@@ -214,6 +214,7 @@ impl Canvas {
 			}
 		}
 		resp.context_menu(|ui| {
+			crate::theme::menu_rows(ui);
 			let n = doc.selection.len();
 			if n > 0 {
 				let any_pending = {
@@ -241,6 +242,7 @@ impl Canvas {
 				let cats: Vec<(String, String, CategoryKind)> = doc.doc.lock().data.categories.iter().map(|c| (c.id.clone(), c.name.clone(), c.kind())).collect();
 				if !cats.is_empty() {
 					ui.menu_button(format!("{}  Move to item", crate::icons::TAG), |ui| {
+						crate::theme::menu_rows(ui);
 						for (id, name, kind) in &cats {
 							if ui.button(name).clicked() {
 								let ids = doc.selection.clone();

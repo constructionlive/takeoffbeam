@@ -160,7 +160,9 @@ pub(super) fn graph_canvas(ui: &mut Ui, doc: &mut OpenDoc, st: &mut GraphState, 
 	if st.clusters.len() > 1 && !st.board {
 		for (name, anchor) in &st.clusters {
 			let members: Vec<&GNode> = st.nodes.iter().filter(|n| n.anchor == *anchor).collect();
-			let Some(top) = members.iter().map(|n| n.pos.y - n.size.y / 2.0).min_by(f32::total_cmp) else { continue };
+			let Some(top) = members.iter().map(|n| n.pos.y - n.size.y / 2.0).min_by(f32::total_cmp) else {
+				continue;
+			};
 			let cx = members.iter().map(|n| n.pos.x).sum::<f32>() / members.len() as f32;
 			let at = st.to_screen(view, Vec2::new(cx, top - 40.0));
 			let size = (22.0 * st.zoom.sqrt()).clamp(11.0, 26.0);
@@ -226,7 +228,9 @@ pub(super) fn graph_canvas(ui: &mut Ui, doc: &mut OpenDoc, st: &mut GraphState, 
 		if !view.intersects(r) {
 			continue;
 		}
-		let Some(node) = map.node(&st.nodes[i].id) else { continue };
+		let Some(node) = map.node(&st.nodes[i].id) else {
+			continue;
+		};
 		let alpha = if lit(i) { 1.0 } else { 0.22 };
 		draw_node(&painter, doc, &st.nodes[i], node, r, p, alpha, selected == Some(i), under == Some(i));
 	}
@@ -263,7 +267,13 @@ pub(super) fn arrow_head(painter: &egui::Painter, from: Pos2, to: Pos2, size: f3
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_node(painter: &egui::Painter, doc: &mut OpenDoc, g: &GNode, n: NodeRef, r: Rect, p: &Palette, alpha: f32, selected: bool, hovered: bool) {
-	let fade = |c: Color32| if alpha < 1.0 { c.gamma_multiply(alpha) } else { c };
+	let fade = |c: Color32| {
+		if alpha < 1.0 {
+			c.gamma_multiply(alpha)
+		} else {
+			c
+		}
+	};
 	if r.width() < CHIP_W {
 		painter.rect_filled(r, 3.0, fade(unmapped_tint(g.color, n)));
 		if selected {
@@ -400,7 +410,7 @@ pub(super) fn waiting_state(ui: &mut Ui, chat: &MapChat, p: &Palette, rect: Rect
 	ui.add_space(4.0);
 	ui.label(RichText::new(format!("On {}. Sheets appear here as it records them; follow along or add instructions in the chat.", chat.model)).size(12.5).color(p.text2));
 	ui.add_space(12.0);
-	ui.add(egui::Spinner::new().size(18.0));
+	crate::widgets::loading_dots(ui, 7.0);
 	ui.add_space(12.0);
 	ui.horizontal(|ui| {
 		ui.add_space((ui.available_width() - 190.0).max(0.0) / 2.0);

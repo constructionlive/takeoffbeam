@@ -4518,6 +4518,7 @@ dependencies = [
  "takeoff-core",
  "takeoff-pdf",
  "thiserror 2.0.21",
+ "tokio",
  "zip",
 ]
 
@@ -4538,6 +4539,7 @@ dependencies = [
  "parking_lot",
  "pdfium-render",
  "reqwest",
+ "resvg",
  "rfd",
  "serde",
  "serde_json",

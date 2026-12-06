@@ -102,6 +102,7 @@ impl MarkupsList {
 					action = Some(ListAction::ExportXlsx);
 				}
 				ui.menu_button(format!("{}  Columns", i::TABLE), |ui| {
+					crate::theme::menu_rows(ui);
 					widgets::section_label(ui, p, "Custom columns");
 					for f in &custom {
 						ui.horizontal(|ui| {

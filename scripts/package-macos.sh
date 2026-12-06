@@ -58,7 +58,9 @@ cp NOTICE LICENSE "$APP/Contents/Resources/"
 ICONSET="$(mktemp -d)/TakeoffDesk.iconset"
 mkdir -p "$ICONSET"
 for s in 16 32 64 128 256 512 1024; do
-	cargo run -q --release -p takeoff-pdf --example svg2png -- assets/icon.svg "$ICONSET/icon_${s}.png" "$s"
+	src=assets/icon.svg
+	[ "$s" -le 32 ] && src=assets/icon-small.svg # simplified design for tiny sizes
+	cargo run -q --release -p takeoff-pdf --example svg2png -- "$src" "$ICONSET/icon_${s}.png" "$s"
 done
 for s in 16 32 128 256 512; do
 	cp "$ICONSET/icon_${s}.png" "$ICONSET/icon_${s}x${s}.png"

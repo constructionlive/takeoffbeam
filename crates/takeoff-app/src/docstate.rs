@@ -186,6 +186,8 @@ pub struct OpenDoc {
 	pub graph: crate::graph_view::GraphState,
 	pub nav: MapNav,
 	pub map_filter: MapFilter,
+	/// Discipline groups folded shut in the Pages list (this document only, for this session).
+	pub folded_groups: HashSet<String>,
 	/// Lines followed in the page's picture, by (page, ends); None = no line.
 	traced: HashMap<(u32, [u64; 4]), Option<Vec<Point>>>,
 	traced_requested: HashSet<(u32, [u64; 4])>,
@@ -256,6 +258,7 @@ impl OpenDoc {
 			graph: Default::default(),
 			nav: MapNav::default(),
 			map_filter: MapFilter::default(),
+			folded_groups: HashSet::new(),
 			crops: HashMap::new(),
 			crops_requested: HashSet::new(),
 			traced: HashMap::new(),
@@ -563,7 +566,9 @@ impl OpenDoc {
 		if self.view_mode == ViewMode::Graph {
 			return;
 		}
-		let Some(node) = self.map.as_ref().and_then(|m| m.node(id)).map(|n| (n.page(), n.region())) else { return };
+		let Some(node) = self.map.as_ref().and_then(|m| m.node(id)).map(|n| (n.page(), n.region())) else {
+			return;
+		};
 		match (view, node) {
 			(Some((page, zoom, pan)), _) => {
 				self.go_to_page(page);
@@ -617,7 +622,9 @@ impl OpenDoc {
 
 	/// A node's short name for the breadcrumb ("A-101", "Detail 3").
 	pub fn crumb(&self, id: &str) -> String {
-		let Some(n) = self.map.as_ref().and_then(|m| m.node(id)) else { return id.to_string() };
+		let Some(n) = self.map.as_ref().and_then(|m| m.node(id)) else {
+			return id.to_string();
+		};
 		match n {
 			NodeRef::Sheet(s) => s.number.clone().unwrap_or_else(|| format!("p{}", s.page)),
 			NodeRef::Part(_, p) => match (&p.label, p.title.trim()) {
@@ -973,7 +980,9 @@ impl OpenDoc {
 
 	/// Compare this page with the revision it replaced; false when it has none (or its file is gone).
 	pub fn compare_previous(&mut self, ctx: &egui::Context) -> bool {
-		let Some(r) = self.doc.lock().data.previous_revision(self.page).cloned() else { return false };
+		let Some(r) = self.doc.lock().data.previous_revision(self.page).cloned() else {
+			return false;
+		};
 		let file = takeoff_pdf::slip::history_path(&self.path, &r);
 		if !file.exists() {
 			return false;

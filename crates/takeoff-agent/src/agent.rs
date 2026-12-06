@@ -18,6 +18,8 @@ use crate::tools::{self, openai_tools, ToolCtx};
 use crate::{AgentContext, AgentEvent, TurnHandle};
 
 pub const MAX_STEPS: u32 = 200;
+/// A tool's result when the estimator pressed Stop while it ran.
+pub const STOPPED: &str = "Stopped by the user before it finished. Anything it had already added stays.";
 const TOOL_TEXT_LIMIT: usize = 16_000;
 
 pub fn start_turn(session: Arc<Mutex<ChatSession>>, ctx: AgentContext, user_text: String) -> TurnHandle {
@@ -238,6 +240,8 @@ fn run_subagent(env: &DelegateEnv, file: &str, brief: &str, tx: &Sender<AgentEve
 fn run_loop(session: &Arc<Mutex<ChatSession>>, tctx: &mut ToolCtx, system: &str, provider: &crate::ProviderConfig, tool_defs: &[Value], tx: &Sender<AgentEvent>, cancel: &Arc<AtomicBool>, max_steps: u32, env: Option<&DelegateEnv>) -> u32 {
 	let mut steps = 0;
 	let mut failures_in_a_row = 0;
+	// Compaction and other model calls on this thread stop with the turn.
+	llm::set_thread_cancel(Some(cancel.clone()));
 	while steps < max_steps {
 		if cancel.load(Ordering::Relaxed) {
 			break;
@@ -245,7 +249,11 @@ fn run_loop(session: &Arc<Mutex<ChatSession>>, tctx: &mut ToolCtx, system: &str,
 		compact_if_needed(session, system, provider, tx);
 		let messages = session.lock().api_messages(system, &provider.model, provider.vision);
 		let main = env.is_some();
+		let mut partial = String::new();
 		let result = llm::stream(provider, &messages, tool_defs, cancel, |d| {
+			if let Delta::Text(t) = &d {
+				partial.push_str(t);
+			}
 			if main {
 				let _ = tx.send(match d {
 					Delta::Text(t) => AgentEvent::TextDelta(t),
@@ -255,7 +263,13 @@ fn run_loop(session: &Arc<Mutex<ChatSession>>, tctx: &mut ToolCtx, system: &str,
 		});
 		let completion = match result {
 			Ok(c) => c,
-			Err(e) if e == "cancelled" => break,
+			Err(e) if e == "cancelled" => {
+				// Keep what it had said when the estimator stopped it.
+				if !partial.trim().is_empty() {
+					session.lock().messages.push(Msg::Assistant { text: partial, reasoning: String::new(), tool_calls: vec![] });
+				}
+				break;
+			}
 			Err(e) => {
 				failures_in_a_row += 1;
 				if failures_in_a_row >= 2 {
@@ -285,7 +299,7 @@ fn run_loop(session: &Arc<Mutex<ChatSession>>, tctx: &mut ToolCtx, system: &str,
 		for call in &completion.tool_calls {
 			if cancel.load(Ordering::Relaxed) {
 				// Every tool call needs a result, or the next request is invalid.
-				session.lock().messages.push(Msg::Tool { call_id: call.id.clone(), name: call.name.clone(), text: "Cancelled by the user.".into(), ok: false, images: vec![], image_captions: vec![], thumb: None });
+				session.lock().messages.push(Msg::Tool { call_id: call.id.clone(), name: call.name.clone(), text: "Not run: stopped by the user.".into(), ok: false, images: vec![], image_captions: vec![], thumb: None });
 				continue;
 			}
 			let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({"_raw": call.arguments}));
@@ -303,6 +317,7 @@ fn run_loop(session: &Arc<Mutex<ChatSession>>, tctx: &mut ToolCtx, system: &str,
 			} else {
 				match tools::call(tctx, &call.name, args) {
 					Ok(o) => (true, o.text, o.images),
+					Err(_) if cancel.load(Ordering::Relaxed) => (false, STOPPED.to_string(), vec![]),
 					Err(e) => (false, format!("Error: {e}"), vec![]),
 				}
 			};

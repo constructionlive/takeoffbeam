@@ -126,7 +126,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 	v.code_bg_color = p.card;
 	v.window_stroke = Stroke::new(1.0, p.border);
 	v.window_corner_radius = CornerRadius::same(6);
-	v.menu_corner_radius = CornerRadius::same(6);
+	v.menu_corner_radius = CornerRadius::same(8);
 	v.window_shadow = Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 38 }) };
 	v.popup_shadow = Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(if dark { 100 } else { 30 }) };
 	v.selection.bg_fill = if dark { Color32::from_rgb(0x5A, 0x2A, 0x16) } else { Color32::from_rgb(0xFC, 0xDD, 0xD0) };
@@ -174,6 +174,18 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 }
 
 /// Hex "#RRGGBB" → Color32.
+/// Roomier, modern rows inside a dropdown or right-click menu. egui's own menu style squeezes
+/// items to 2 px padding; call this first thing inside every menu closure.
+pub fn menu_rows(ui: &mut egui::Ui) {
+	let s = ui.style_mut();
+	s.spacing.button_padding = egui::vec2(10.0, 5.0);
+	s.spacing.item_spacing.y = 1.0;
+	s.spacing.interact_size.y = 28.0;
+	for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.open] {
+		w.corner_radius = CornerRadius::same(5);
+	}
+}
+
 pub fn hex(s: &str) -> Color32 {
 	let h = s.trim_start_matches('#');
 	let v = |i: usize| u8::from_str_radix(h.get(i..i + 2).unwrap_or("ff"), 16).unwrap_or(255);

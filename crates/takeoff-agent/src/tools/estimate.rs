@@ -22,7 +22,7 @@ pub(crate) fn check_waste(w: Option<f64>) -> Result<(Option<f64>, Option<String>
 	match w {
 		None => Ok((None, None)),
 		Some(v) if !v.is_finite() || v < 0.0 => Err(format!("waste_pct must be a percent ≥ 0 (10 = 10%), got {v}")),
-		Some(v) if v == 0.0 => Ok((None, None)),
+		Some(0.0) => Ok((None, None)),
 		Some(v) if v > WASTE_WARN_PCT => {
 			Ok((Some(v), Some(format!("Note: {v}% waste is unusually high (typical is 3–15%); check it is a percent (10 = 10%), not a factor."))))
 		}

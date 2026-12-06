@@ -2,6 +2,7 @@
 //! the transcript the UI shows, and the API message list (with images
 //! injected after each run of tool results, newest few only).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -140,6 +141,11 @@ pub struct TranscriptEntry {
 	pub image_png: Option<Vec<u8>>,
 	pub attachments: Vec<ViewAttachment>,
 	pub images: Vec<UserImage>,
+	/// A tool step's call id, its arguments (JSON, as the model sent them) and
+	/// its whole result text (`text` is only the first line).
+	pub call_id: Option<String>,
+	pub tool_args: Option<String>,
+	pub detail: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -176,23 +182,29 @@ impl ChatSession {
 	}
 
 	pub fn transcript(&self) -> Vec<TranscriptEntry> {
+		let entry = |role, text: String| TranscriptEntry { role, text, tool_name: None, tool_ok: None, image_png: None, attachments: vec![], images: vec![], call_id: None, tool_args: None, detail: String::new() };
 		let mut out = Vec::new();
+		// Each call's arguments, from the assistant message that made it.
+		let mut args: HashMap<&str, &str> = HashMap::new();
 		for m in &self.messages {
 			match m {
-				Msg::User { text, attachments, images, .. } => out.push(TranscriptEntry { role: Role::User, text: text.clone(), tool_name: None, tool_ok: None, image_png: None, attachments: attachments.clone(), images: images.clone() }),
-				Msg::Assistant { text, .. } => {
+				Msg::User { text, attachments, images, .. } => out.push(TranscriptEntry { attachments: attachments.clone(), images: images.clone(), ..entry(Role::User, text.clone()) }),
+				Msg::Assistant { text, tool_calls, .. } => {
+					for c in tool_calls {
+						args.insert(&c.id, &c.arguments);
+					}
 					if !text.trim().is_empty() {
-						out.push(TranscriptEntry { role: Role::Assistant, text: text.clone(), tool_name: None, tool_ok: None, image_png: None, attachments: vec![], images: vec![] });
+						out.push(entry(Role::Assistant, text.clone()));
 					}
 				}
-				Msg::Tool { name, text, ok, thumb, .. } => out.push(TranscriptEntry {
-					role: Role::Tool,
-					text: first_line(text),
+				Msg::Tool { call_id, name, text, ok, thumb, .. } => out.push(TranscriptEntry {
 					tool_name: Some(name.clone()),
 					tool_ok: Some(*ok),
 					image_png: thumb.as_ref().map(|t| t.as_ref().clone()),
-					attachments: vec![],
-					images: vec![],
+					call_id: Some(call_id.clone()),
+					tool_args: args.get(call_id.as_str()).map(|a| a.to_string()),
+					detail: text.clone(),
+					..entry(Role::Tool, first_line(text))
 				}),
 			}
 		}

@@ -254,7 +254,9 @@ impl TakeoffApp {
 				}
 			}
 			MapAction::Ask { page, region, title } => {
-				let Some(path) = self.docs.get(active).map(|d| d.path.clone()) else { return };
+				let Some(path) = self.docs.get(active).map(|d| d.path.clone()) else {
+					return;
+				};
 				let region = region.map(|r| (r.x, r.y, r.w, r.h)).unwrap_or((0.0, 0.0, 1.0, 1.0));
 				self.ai.ask_about(takeoff_agent::ViewAttachment { drawing: path, page, region }, &format!("What is {title}, and what does it connect to?"));
 				self.settings.right_panel = true;
@@ -271,7 +273,9 @@ impl TakeoffApp {
 	/// Map the set: a new conversation in the AI tab, on the chat's model.
 	pub(super) fn start_map_chat(&mut self, instructions: String, fresh: bool) {
 		let active = self.active;
-		let Some(d) = self.docs.get_mut(active) else { return };
+		let Some(d) = self.docs.get_mut(active) else {
+			return;
+		};
 		if fresh {
 			d.delete_map();
 		}
@@ -294,12 +298,15 @@ impl TakeoffApp {
 		}
 	}
 
-	/// Take the canvas to where the AI is looking (switching tabs if needed).
+	/// Take the canvas to where the AI is looking, or to a step the estimator
+	/// clicked (switching tabs if needed).
 	pub(super) fn follow_agent(&mut self) {
-		let Some((path, page, region)) = self.ai.follow_request.take() else { return };
-		if !self.settings.follow_agent {
+		// A step's thumbnail clicked goes there whether or not the canvas follows the AI.
+		let shown = self.ai.show_request.take();
+		let followed = self.ai.follow_request.take().filter(|_| self.settings.follow_agent);
+		let Some((path, page, region)) = shown.or(followed) else {
 			return;
-		}
+		};
 		if let Some(idx) = self.docs.iter().position(|d| d.path == path) {
 			// A tab not shown yet doesn't know the canvas size; it's the same canvas.
 			let canvas = self.docs.get(self.active).map(|d| d.canvas_rect).filter(|r| r.area() > 0.0);

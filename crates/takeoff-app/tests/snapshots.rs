@@ -348,3 +348,26 @@ fn estimate_snapshot() {
 	}
 	std::fs::remove_dir_all(dir).ok();
 }
+
+/// Start screen at 2x in both themes, to check the brand mark in the title bar and on the
+/// start screen is crisp.
+#[test]
+#[ignore]
+fn brand_snapshot() {
+	for (tag, theme) in [("dark", ThemeChoice::Dark), ("light", ThemeChoice::Light)] {
+		let mut h = Harness::builder().with_size(egui::vec2(1000.0, 640.0)).with_pixels_per_point(2.0).wgpu().build_ui_state(
+			move |ui, state: &mut Option<TakeoffApp>| {
+				let Some(app) = state.as_mut() else {
+					let mut s = Settings::default();
+					s.theme = theme;
+					*state = Some(TakeoffApp::new(ui.ctx(), s));
+					return;
+				};
+				app.frame(ui);
+			},
+			None,
+		);
+		h.run_steps(4);
+		save(&mut h, &format!("{tag}-brand"));
+	}
+}

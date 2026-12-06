@@ -59,7 +59,7 @@ pub fn ui(ui: &mut Ui, doc: &mut OpenDoc, p: &Palette, chat: &MapChat) -> Option
 	};
 	if chat.running_here {
 		ui.horizontal(|ui| {
-			ui.add(egui::Spinner::new().size(12.0));
+			crate::widgets::loading_dots(ui, 4.5);
 			ui.label(RichText::new("The AI is mapping the set").size(12.0).color(p.text2));
 			if ui.link(RichText::new("Open chat").size(12.0)).clicked() {
 				action = Some(MapAction::OpenChat);
@@ -73,7 +73,9 @@ pub fn ui(ui: &mut Ui, doc: &mut OpenDoc, p: &Palette, chat: &MapChat) -> Option
 		widgets::hint(ui, p, &format!("Page {} isn't in the map yet. Pick a sheet in Graph view, or continue mapping from there.", doc.page));
 		return action;
 	};
-	let Some(node) = map.node(&id) else { return action };
+	let Some(node) = map.node(&id) else {
+		return action;
+	};
 	let graph = doc.view_mode == ViewMode::Graph;
 	egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
 		ui.set_width(ui.available_width());

@@ -126,6 +126,7 @@ impl RightPanel {
 			}
 		}
 		ui.menu_button(format!("{}  From price book…", i::BOOK_OPEN), |ui| {
+			crate::theme::menu_rows(ui);
 			if let Some(e) = pbv::picker(ui, book, &mut self.book_query, cat.kind(), p) {
 				edit = Some(BookEdit::Apply(Box::new(e)));
 				ui.close();
@@ -288,6 +289,7 @@ impl RightPanel {
 					self.open_pricebook = true;
 				}
 				ui.menu_button(RichText::new(format!("{}  New", i::PLUS)).size(12.5), |ui| {
+					crate::theme::menu_rows(ui);
 					for (kind, label) in [(CategoryKind::Count, "Count item"), (CategoryKind::Length, "Length item"), (CategoryKind::Area, "Area item")] {
 						if ui.button(format!("{}  {label}", widgets::kind_icon(kind))).clicked() {
 							let id = new_id("c");

@@ -373,6 +373,30 @@ fn many_disciplines_group_into_one_filter() {
 	}
 	snap(&mut h, "pages-grouped");
 	use egui_kittest::kittest::Queryable;
+	// The page tools sit on one row; what doesn't fit is under "⋯", named.
+	let tops: Vec<f32> = takeoff_app::left_panel::PageTool::ALL.iter().filter_map(|t| h.query_by_label(t.label()).map(|n| n.rect().min.y)).collect();
+	assert!(tops.len() >= 4, "the most used tools show: {tops:?}");
+	assert!(tops.iter().all(|y| (y - tops[0]).abs() < 0.5), "one row: {tops:?}");
+	h.query_by_label("More page tools").expect("the overflow menu").click();
+	pump(&mut h, 3);
+	snap(&mut h, "pages-tools-more");
+	assert!(h.query_by_label_contains("Merge PDFs").is_some(), "the menu lists the hidden tools by name");
+	h.event(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+	pump(&mut h, 3);
+	// Collapse every group, then expand them again.
+	h.query_by_label("Collapse all groups").expect("collapse all").click();
+	pump(&mut h, 3);
+	assert!(app(&mut h).debug_doc().unwrap().folded_groups.contains("General"), "groups fold");
+	snap(&mut h, "pages-collapsed");
+	h.query_by_label("Expand all groups").expect("expand all").click();
+	pump(&mut h, 3);
+	assert!(app(&mut h).debug_doc().unwrap().folded_groups.is_empty(), "groups open again");
+	h.query_by_label_contains("General,").expect("a group header").click();
+	pump(&mut h, 3);
+	assert_eq!(app(&mut h).debug_doc().unwrap().folded_groups.len(), 1, "a header folds its group");
+	h.query_by_label_contains("General,").expect("a group header").click();
+	pump(&mut h, 3);
+	assert!(app(&mut h).debug_doc().unwrap().folded_groups.is_empty());
 	h.query_by_label_contains("All disciplines").expect("the discipline filter").click();
 	pump(&mut h, 4);
 	snap(&mut h, "pages-filter-open");
@@ -392,7 +416,9 @@ fn many_disciplines_group_into_one_filter() {
 #[test]
 #[ignore]
 fn real_board() {
-	let Ok(pdf) = std::env::var("GRAPH_REAL_PDF") else { return };
+	let Ok(pdf) = std::env::var("GRAPH_REAL_PDF") else {
+		return;
+	};
 	let mut h = harness(ThemeChoice::Dark);
 	pump(&mut h, 2);
 	let ctx = h.ctx.clone();

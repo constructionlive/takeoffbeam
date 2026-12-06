@@ -300,7 +300,9 @@ impl PriceBookWindow {
 
 	/// The "Couldn't import" notice: why, and a way out.
 	fn blocked_notice(&mut self, ui: &mut egui::Ui, p: &Palette) {
-		let Some((b, files)) = &self.blocked else { return };
+		let Some((b, files)) = &self.blocked else {
+			return;
+		};
 		let mut dismiss = false;
 		egui::Frame::new().fill(p.hover).corner_radius(4).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
 			ui.horizontal_wrapped(|ui| {
@@ -423,7 +425,7 @@ impl PriceBookWindow {
 				self.blocked_notice(ui, p);
 				if self.importing {
 					ui.horizontal(|ui| {
-						ui.spinner();
+						crate::widgets::loading_dots(ui, 4.5);
 						widgets::hint(ui, p, "Importing via AI… new prices show up here as they're added. Follow along in the AI panel.");
 					});
 				}
@@ -542,6 +544,7 @@ impl PriceBookWindow {
 						}
 					}
 					row.response().on_hover_text(tip).context_menu(|ui| {
+						crate::theme::menu_rows(ui);
 						if ui.button(RichText::new(format!("{}  Delete", i::TRASH_2)).color(p.danger)).clicked() {
 							delete = Some(e.id.clone());
 							ui.close();

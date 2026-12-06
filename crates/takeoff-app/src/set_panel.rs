@@ -150,108 +150,248 @@ impl OpenSet {
 		self.docs.iter().map(|d| d.name.clone()).collect()
 	}
 
-	/// The Set tab: the set's drawings, each with its sheets.
-	pub fn ui(&mut self, ui: &mut egui::Ui, open: &[OpenDoc], active: Option<&Path>, p: &Palette) -> Option<SetAction> {
-		let mut action = None;
-		ui.horizontal(|ui| {
-			ui.label(RichText::new(i::FILES).font(theme::icon_font(14.0)).color(p.accent));
-			ui.add(egui::Label::new(RichText::new(self.name()).font(theme::semibold(13.0))).truncate()).on_hover_text(self.path.display().to_string());
-		});
-		ui.horizontal_wrapped(|ui| {
-			ui.spacing_mut().item_spacing.x = 2.0;
-			if widgets::icon_button(ui, p, i::SIGMA, "Project takeoff: every drawing's quantities and markups together", self.summary_open).clicked() {
-				action = Some(SetAction::Summary);
-			}
-			if widgets::icon_button(ui, p, i::REFRESH_CW, "Slip-sheet a new revision into the set…", false).clicked() {
-				action = Some(SetAction::SlipSheet);
-			}
-			if widgets::icon_button(ui, p, i::FILE_PLUS, "Add drawings to the set…", false).clicked() {
-				action = Some(SetAction::AddDrawings);
-			}
-			if widgets::icon_button(ui, p, i::X, "Close the set (its drawings stay open)", false).clicked() {
-				action = Some(SetAction::Close);
-			}
-		});
-		let total: usize = self.docs.iter().map(|d| d.sheets.as_ref().and_then(|s| s.as_ref().ok()).map_or(0, Vec::len)).sum();
-		widgets::hint(ui, p, &format!("{} drawing{} · {total} sheets · click a sheet to open it", self.docs.len(), if self.docs.len() == 1 { "" } else { "s" }));
-		ui.add_space(4.0);
-		let width = ui.available_width();
-		egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-			ui.set_max_width(width);
-			for (k, d) in self.docs.iter().enumerate() {
-				let doc = open.iter().find(|o| o.path == d.path);
-				let folded = self.folded.contains(&k);
-				let head = ui.horizontal(|ui| {
-					ui.label(RichText::new(if folded { i::CHEVRON_RIGHT } else { i::CHEVRON_DOWN }).font(theme::icon_font(11.0)).color(p.muted));
-					ui.label(RichText::new(i::FILE_TEXT).font(theme::icon_font(12.0)).color(if doc.is_some() { p.accent } else { p.muted }));
-					let count = d.sheets.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.len().to_string()).unwrap_or_default();
-					ui.add(egui::Label::new(RichText::new(d.name.to_uppercase()).font(theme::semibold(10.5)).color(p.text2)).truncate());
-					ui.label(RichText::new(count).size(11.0).color(p.muted));
-				});
-				let head = ui.interact(head.response.rect, ui.id().with(("set-doc", k)), Sense::click());
-				if head.clicked() {
-					if folded {
-						self.folded.remove(&k);
-					} else {
-						self.folded.insert(k);
-					}
-				}
-				head.on_hover_text(d.path.display().to_string());
-				if folded {
-					continue;
-				}
-				// An open drawing's history is live (undo takes it away again).
-				let live_revised: Option<HashSet<u32>> = doc.map(|o| o.doc.lock().data.sheet_revisions.iter().map(|r| r.page).collect());
-				match &d.sheets {
-					None => {
-						ui.horizontal(|ui| {
-							ui.add_space(18.0);
-							ui.spinner();
-						});
-					}
-					Some(Err(e)) => {
-						ui.label(RichText::new(format!("   {e}")).color(p.danger).size(11.5));
-					}
-					Some(Ok(sheets)) => {
-						for s in sheets {
-							let current = active == Some(d.path.as_path()) && doc.is_some_and(|o| o.page == s.page);
-							let label = match (&s.number, s.title.as_deref().map(str::trim).filter(|t| !t.is_empty())) {
-								(Some(n), Some(t)) => format!("{n}  {t}"),
-								(Some(n), None) => n.clone(),
-								(None, Some(t)) => format!("p{}  {t}", s.page),
-								(None, None) => format!("Page {}", s.page),
-							};
-							let revised = live_revised.as_ref().unwrap_or(&d.revised).contains(&s.page);
-							let (rect, resp) = ui.allocate_exact_size(Vec2::new(width - 4.0, 22.0), Sense::click());
-							let painter = ui.painter();
-							if current {
-								painter.rect_filled(rect, 4.0, p.hover);
-								painter.rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(2.5, rect.height())), 1.0, p.accent);
-							} else if resp.hovered() {
-								painter.rect_filled(rect, 4.0, p.hover);
-							}
-							let mut job = egui::text::LayoutJob::simple_singleline(label, if current { theme::semibold(12.0) } else { theme::medium(12.0) }, if current { p.text } else { p.text2 });
-							job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 48.0).max(20.0));
-							let g = painter.layout_job(job);
-							painter.galley(rect.left_center() + Vec2::new(18.0, -g.size().y / 2.0), g, p.text);
-							if revised {
-								painter.text(rect.right_center() - Vec2::new(6.0, 0.0), egui::Align2::RIGHT_CENTER, i::HISTORY, theme::icon_font(11.0), p.muted);
-							}
-							// Its name for screen readers and tests.
-							let name = format!("{} {}", d.name, s.number.clone().unwrap_or_else(|| format!("p{}", s.page)));
-							resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-							let resp = resp.on_hover_text(format!("{} · page {}{}", d.name, s.page, if revised { " · revised (Compare with the previous revision)" } else { "" }));
-							if resp.clicked() {
-								action = Some(SetAction::OpenSheet(d.path.clone(), s.page));
-							}
-						}
-					}
-				}
-				ui.add_space(6.0);
-			}
-		});
-		action
-	}
+    /// The Set tab: the set's drawings, each with its sheets.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        open: &[OpenDoc],
+        active: Option<&Path>,
+        p: &Palette,
+    ) -> Option<SetAction> {
+        let mut action = None;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(i::FILES)
+                    .font(theme::icon_font(14.0))
+                    .color(p.accent),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(self.name()).font(theme::semibold(13.0))).truncate(),
+            )
+            .on_hover_text(self.path.display().to_string());
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::icon_button(
+                ui,
+                p,
+                i::SIGMA,
+                "Project takeoff: every drawing's quantities and markups together",
+                self.summary_open,
+            )
+            .clicked()
+            {
+                action = Some(SetAction::Summary);
+            }
+            if widgets::icon_button(
+                ui,
+                p,
+                i::REFRESH_CW,
+                "Slip-sheet a new revision into the set…",
+                false,
+            )
+            .clicked()
+            {
+                action = Some(SetAction::SlipSheet);
+            }
+            if widgets::icon_button(ui, p, i::FILE_PLUS, "Add drawings to the set…", false)
+                .clicked()
+            {
+                action = Some(SetAction::AddDrawings);
+            }
+            if widgets::icon_button(ui, p, i::X, "Close the set (its drawings stay open)", false)
+                .clicked()
+            {
+                action = Some(SetAction::Close);
+            }
+        });
+        let total: usize = self
+            .docs
+            .iter()
+            .map(|d| {
+                d.sheets
+                    .as_ref()
+                    .and_then(|s| s.as_ref().ok())
+                    .map_or(0, Vec::len)
+            })
+            .sum();
+        widgets::hint(
+            ui,
+            p,
+            &format!(
+                "{} drawing{} · {total} sheets · click a sheet to open it",
+                self.docs.len(),
+                if self.docs.len() == 1 { "" } else { "s" }
+            ),
+        );
+        ui.add_space(4.0);
+        let width = ui.available_width();
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.set_max_width(width);
+                for (k, d) in self.docs.iter().enumerate() {
+                    let doc = open.iter().find(|o| o.path == d.path);
+                    let folded = self.folded.contains(&k);
+                    let head = ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if folded {
+                                i::CHEVRON_RIGHT
+                            } else {
+                                i::CHEVRON_DOWN
+                            })
+                            .font(theme::icon_font(11.0))
+                            .color(p.muted),
+                        );
+                        ui.label(
+                            RichText::new(i::FILE_TEXT)
+                                .font(theme::icon_font(12.0))
+                                .color(if doc.is_some() { p.accent } else { p.muted }),
+                        );
+                        let count = d
+                            .sheets
+                            .as_ref()
+                            .and_then(|s| s.as_ref().ok())
+                            .map(|s| s.len().to_string())
+                            .unwrap_or_default();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(d.name.to_uppercase())
+                                    .font(theme::semibold(10.5))
+                                    .color(p.text2),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(RichText::new(count).size(11.0).color(p.muted));
+                    });
+                    let head = ui.interact(
+                        head.response.rect,
+                        ui.id().with(("set-doc", k)),
+                        Sense::click(),
+                    );
+                    if head.clicked() {
+                        if folded {
+                            self.folded.remove(&k);
+                        } else {
+                            self.folded.insert(k);
+                        }
+                    }
+                    head.on_hover_text(d.path.display().to_string());
+                    if folded {
+                        continue;
+                    }
+                    // An open drawing's history is live (undo takes it away again).
+                    let live_revised: Option<HashSet<u32>> = doc.map(|o| {
+                        o.doc
+                            .lock()
+                            .data
+                            .sheet_revisions
+                            .iter()
+                            .map(|r| r.page)
+                            .collect()
+                    });
+                    match &d.sheets {
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.add_space(18.0);
+                                crate::widgets::loading_dots(ui, 4.5);
+                            });
+                        }
+                        Some(Err(e)) => {
+                            ui.label(RichText::new(format!("   {e}")).color(p.danger).size(11.5));
+                        }
+                        Some(Ok(sheets)) => {
+                            for s in sheets {
+                                let current = active == Some(d.path.as_path())
+                                    && doc.is_some_and(|o| o.page == s.page);
+                                let label = match (
+                                    &s.number,
+                                    s.title.as_deref().map(str::trim).filter(|t| !t.is_empty()),
+                                ) {
+                                    (Some(n), Some(t)) => format!("{n}  {t}"),
+                                    (Some(n), None) => n.clone(),
+                                    (None, Some(t)) => format!("p{}  {t}", s.page),
+                                    (None, None) => format!("Page {}", s.page),
+                                };
+                                let revised = live_revised
+                                    .as_ref()
+                                    .unwrap_or(&d.revised)
+                                    .contains(&s.page);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(width - 4.0, 22.0),
+                                    Sense::click(),
+                                );
+                                let painter = ui.painter();
+                                if current {
+                                    painter.rect_filled(rect, 4.0, p.hover);
+                                    painter.rect_filled(
+                                        egui::Rect::from_min_size(
+                                            rect.min,
+                                            Vec2::new(2.5, rect.height()),
+                                        ),
+                                        1.0,
+                                        p.accent,
+                                    );
+                                } else if resp.hovered() {
+                                    painter.rect_filled(rect, 4.0, p.hover);
+                                }
+                                let mut job = egui::text::LayoutJob::simple_singleline(
+                                    label,
+                                    if current {
+                                        theme::semibold(12.0)
+                                    } else {
+                                        theme::medium(12.0)
+                                    },
+                                    if current { p.text } else { p.text2 },
+                                );
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                    (rect.width() - 48.0).max(20.0),
+                                );
+                                let g = painter.layout_job(job);
+                                painter.galley(
+                                    rect.left_center() + Vec2::new(18.0, -g.size().y / 2.0),
+                                    g,
+                                    p.text,
+                                );
+                                if revised {
+                                    painter.text(
+                                        rect.right_center() - Vec2::new(6.0, 0.0),
+                                        egui::Align2::RIGHT_CENTER,
+                                        i::HISTORY,
+                                        theme::icon_font(11.0),
+                                        p.muted,
+                                    );
+                                }
+                                // Its name for screen readers and tests.
+                                let name = format!(
+                                    "{} {}",
+                                    d.name,
+                                    s.number.clone().unwrap_or_else(|| format!("p{}", s.page))
+                                );
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name)
+                                });
+                                let resp = resp.on_hover_text(format!(
+                                    "{} · page {}{}",
+                                    d.name,
+                                    s.page,
+                                    if revised {
+                                        " · revised (Compare with the previous revision)"
+                                    } else {
+                                        ""
+                                    }
+                                ));
+                                if resp.clicked() {
+                                    action = Some(SetAction::OpenSheet(d.path.clone(), s.page));
+                                }
+                            }
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+        action
+    }
 
 	/// Each document's takeoff, live when it's open, else from its sidecar.
 	fn stamps(&self, open: &[OpenDoc]) -> Vec<Stamp> {

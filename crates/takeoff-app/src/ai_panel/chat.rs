@@ -1,10 +1,12 @@
 //! The chat itself: the panel's layout, the transcript, the composer and how
 //! messages (markdown, images, tool steps) are drawn.
 
+use super::steps::{step_group, StepRow, StepsCx};
 use super::*;
 
 impl AiPanel {
 	pub(super) fn history_menu(&mut self, ui: &mut egui::Ui, path: &PathBuf, p: &Palette) {
+		crate::theme::menu_rows(ui);
 		ui.set_min_width(320.0);
 		let past = past_chats(path);
 		if past.is_empty() {
@@ -15,8 +17,9 @@ impl AiPanel {
 		ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
 			for c in past.iter().take(50) {
 				let label = format!("{}\n{} · {} message{}", short(&c.title, 60), ago(c.saved_ms), c.messages, if c.messages == 1 { "" } else { "s" });
-				let enabled = self.turn.is_none();
+				let enabled = !self.busy();
 				if ui.add_enabled(enabled, egui::Button::new(RichText::new(label).size(12.0)).frame(false).wrap()).clicked() {
+					self.settle_stopped();
 					if let Some(chat) = std::fs::read(&c.file).ok().and_then(|b| serde_json::from_slice::<ChatSession>(&b).ok()) {
 						let session = self.session(path);
 						let current = std::mem::replace(&mut *session.lock(), chat);
@@ -50,7 +53,7 @@ impl AiPanel {
 					}
 					let r = widgets::icon_button(ui, p, i::HISTORY, "Past conversations", false);
 					egui::Popup::menu(&r).show(|ui| self.history_menu(ui, &path, p));
-					if widgets::icon_button(ui, p, i::PLUS, "New conversation (this one stays in history)", false).clicked() && self.turn.is_none() {
+					if widgets::icon_button(ui, p, i::PLUS, "New conversation (this one stays in history)", false).clicked() && !self.busy() {
 						self.new_conversation(&path);
 					}
 				}
@@ -75,13 +78,13 @@ impl AiPanel {
 				if r.hovered() {
 					ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
 				}
-				egui::Popup::menu(&r).width(w.max(360.0)).show(|ui| self.model_menu(ui, settings, p));
+				egui::Popup::menu(&r).width(w.max(360.0)).show(|ui| self.model_menu(ui, settings, p, rect));
 			});
 		});
 		if let ServerState::Starting = self.server_state {
 			if settings.model.starts_with("local:") {
 				ui.horizontal(|ui| {
-					ui.spinner();
+					crate::widgets::loading_dots(ui, 4.5);
 					widgets::hint(ui, p, "Loading the model into memory… first load can take a minute.");
 				});
 			}
@@ -99,65 +102,33 @@ impl AiPanel {
 		let mut jump: Option<ViewAttachment> = None;
 		// Vertical only: text wraps to the panel; code and tables scroll sideways on their own.
 		ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).max_height((avail - composer_h).max(80.0)).show(ui, |ui| {
-			if transcript.is_empty() && self.turn.is_none() && self.live.text.is_empty() {
+			if transcript.is_empty() && self.turn.is_none() && !self.live.has_text() {
 				self.welcome(ui, doc, settings, p);
 			}
-			let mut tool_run: Vec<&takeoff_agent::TranscriptEntry> = Vec::new();
-			let flush = |ui: &mut egui::Ui, run: &mut Vec<&takeoff_agent::TranscriptEntry>, thumbs: &mut HashMap<String, TextureHandle>| {
-				if run.is_empty() {
-					return;
-				}
-				let n = run.len();
-				let failed = run.iter().filter(|e| e.tool_ok == Some(false)).count();
-				let id = ui.make_persistent_id(("steps", run[0].text.len(), run[0].tool_name.clone(), n));
-				egui::CollapsingHeader::new(RichText::new(format!("{}  {n} step{}{}", i::WAND_SPARKLES, if n == 1 { "" } else { "s" }, if failed > 0 { format!(" · {failed} failed") } else { String::new() })).size(12.0).color(p.text2))
-					.id_salt(id)
-					.default_open(false)
-					.show(ui, |ui| {
-						for (k, e) in run.iter().enumerate() {
-							ui.horizontal_wrapped(|ui| {
-								let ok = e.tool_ok.unwrap_or(true);
-								ui.label(RichText::new(if ok { i::CHECK } else { i::CIRCLE_ALERT }).font(theme::icon_font(12.0)).color(if ok { p.success } else { p.danger }));
-								ui.label(RichText::new(tool_title(e.tool_name.as_deref().unwrap_or("tool"))).font(theme::semibold(12.0)));
-								ui.label(RichText::new(short(&e.text, 160)).size(11.5).color(p.text2));
-							});
-							if let Some(png) = &e.image_png {
-								let key = format!("t{}-{}-{k}", png.len(), e.text.len());
-								let tex = thumbs.entry(key.clone()).or_insert_with(|| {
-									let img = image::load_from_memory(png).map(|i| i.to_rgba8()).unwrap_or_else(|_| image::RgbaImage::new(1, 1));
-									ui.ctx().load_texture(key, egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()), egui::TextureOptions::LINEAR)
-								});
-								let size = tex.size_vec2();
-								let w = size.x.min(ui.available_width());
-								ui.image((tex.id(), egui::vec2(w, size.y * w / size.x)));
-							}
-						}
-					});
-				run.clear();
-			};
+			// Sheet numbers for the steps' words ("Found 12 doors on A-101").
+			let sheet = |page: u32| Some(doc.page_label(page)).filter(|l| !l.starts_with("Page "));
+			let mut place: Option<Place> = None;
+			let mut run: Vec<StepRow> = Vec::new();
 			let upto = if self.turn.is_some() { self.live.transcript_len.min(transcript.len()) } else { transcript.len() };
 			for e in &transcript[..upto] {
-				match e.role {
-					Role::Tool => tool_run.push(e),
-					Role::User => {
-						flush(ui, &mut tool_run, &mut self.thumbs);
-						user_bubble(ui, p, &e.text);
-						image_strip(ui, p, &e.images, &mut self.thumbs, false);
-						attachment_chips(ui, p, &e.attachments, &doc.path, &mut jump);
-					}
-					Role::Assistant => {
-						flush(ui, &mut tool_run, &mut self.thumbs);
-						if !e.text.trim().is_empty() {
-							markdown(ui, p, &e.text);
-						}
-					}
+				if e.role == Role::Tool {
+					run.push(self.transcript_step(ui.ctx(), e));
+					continue;
+				}
+				flush_steps(ui, p, &sheet, &mut run, &mut place);
+				if e.role == Role::User {
+					user_bubble(ui, p, &e.text);
+					image_strip(ui, p, &e.images, &mut self.thumbs, false);
+					attachment_chips(ui, p, &e.attachments, &doc.path, &mut jump);
+				} else if !e.text.trim().is_empty() {
+					markdown(ui, p, &e.text);
 				}
 			}
-			flush(ui, &mut tool_run, &mut self.thumbs);
+			flush_steps(ui, p, &sheet, &mut run, &mut place);
 			if let Some(q) = &self.queued {
 				user_bubble(ui, p, q);
 				ui.horizontal(|ui| {
-					ui.spinner();
+					crate::widgets::loading_dots(ui, 4.5);
 					widgets::hint(ui, p, "Waiting for the model to load…");
 				});
 			}
@@ -167,42 +138,32 @@ impl AiPanel {
 					image_strip(ui, p, &self.live.asked_images, &mut self.thumbs, false);
 					attachment_chips(ui, p, &self.live.asked_attachments, &doc.path, &mut jump);
 				}
-				// Finished steps fold away like they do once the turn is over; the
-				// running one shows as a single line.
-				let done: Vec<&Step> = self.live.steps.iter().filter(|s| s.ok.is_some()).collect();
-				if !done.is_empty() {
-					let n = done.len();
-					let failed = done.iter().filter(|s| s.ok == Some(false)).count();
-					egui::CollapsingHeader::new(RichText::new(format!("{}  {n} step{}{}", i::WAND_SPARKLES, if n == 1 { "" } else { "s" }, if failed > 0 { format!(" · {failed} failed") } else { String::new() })).size(12.0).color(p.text2))
-						.id_salt("live-steps")
-						.default_open(false)
-						.show(ui, |ui| {
-							for s in &done {
-								ui.horizontal_wrapped(|ui| {
-									let ok = s.ok == Some(true);
-									ui.label(RichText::new(if ok { i::CHECK } else { i::CIRCLE_ALERT }).font(theme::icon_font(12.0)).color(if ok { p.success } else { p.danger }));
-									ui.label(RichText::new(tool_title(&s.name)).font(theme::semibold(12.0)));
-									ui.label(RichText::new(short(&s.summary, 140)).size(11.5).color(p.text2));
-								});
-								if let Some(t) = &s.thumb {
-									let size = t.size_vec2();
-									let w = size.x.min(ui.available_width());
-									ui.image((t.id(), egui::vec2(w, size.y * w / size.x)));
-								}
+				// Text and steps in the order they came. Each run of steps between two
+				// texts is its own group; in the last one the running step stays in sight.
+				let tl = self.live.transcript_len;
+				let mut run: Vec<StepRow> = Vec::new();
+				for it in &self.live.items {
+					match it {
+						LiveItem::Step(s) => run.push(live_step(s)),
+						LiveItem::Text(t) => {
+							if !run.is_empty() {
+								step_group(ui, &mut StepsCx { p, sheet: &sheet, jump: &mut place }, ("live", tl, run[0].id.clone()), &run, false);
+								run.clear();
 							}
-						});
+							if !t.trim().is_empty() {
+								markdown(ui, p, t.trim());
+							}
+						}
+					}
 				}
-				for s in self.live.steps.iter().filter(|s| s.ok.is_none()) {
-					ui.horizontal(|ui| {
-						ui.spinner();
-						ui.label(RichText::new(format!("{}…", tool_title(&s.name))).size(12.0).color(p.text2));
-					});
+				if !run.is_empty() {
+					step_group(ui, &mut StepsCx { p, sheet: &sheet, jump: &mut place }, ("live", tl, run[0].id.clone()), &run, true);
 				}
-				if !self.live.text.trim().is_empty() {
-					markdown(ui, p, self.live.text.trim());
-				} else if self.live.steps.iter().all(|s| s.ok.is_some()) {
+				let streaming = matches!(self.live.items.last(), Some(LiveItem::Text(t)) if !t.trim().is_empty());
+				if !streaming && !self.live.stopping && self.live.steps().all(|s| s.ok.is_some()) {
 					ui.horizontal(|ui| {
-						ui.spinner();
+						ui.add_space(6.0);
+						crate::widgets::loading_dots(ui, 4.5);
 						let secs = self.live.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
 						widgets::hint(ui, p, &format!("Thinking… {secs}s"));
 					});
@@ -210,9 +171,16 @@ impl AiPanel {
 			}
 			if let Some(e) = &self.live.error {
 				ui.add_space(6.0);
-				egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0xF8, 0x71, 0x71, 28)).corner_radius(4).inner_margin(8).show(ui, |ui| {
-					ui.label(RichText::new(format!("{}  {e}", i::CIRCLE_ALERT)).color(p.danger).size(12.5));
-				});
+				error_note(ui, p, e);
+			} else if self.live.stopping || self.live.stopped {
+				stopped_note(ui, p);
+			}
+			// A step's picture or "Show on the canvas" was clicked.
+			if let Some(pl) = place {
+				match pl.drawing {
+					Some(d) if d != doc.path => self.show_request = Some((d, pl.page, pl.region)),
+					_ => jump = Some(ViewAttachment { drawing: doc.path.clone(), page: pl.page, region: pl.region }),
+				}
 			}
 		});
 
@@ -393,6 +361,103 @@ impl AiPanel {
 				}
 			});
 		}
+	}
+}
+
+impl AiPanel {
+	/// A saved tool step, with what this session remembers of it (time, place).
+	fn transcript_step(&mut self, ctx: &egui::Context, e: &takeoff_agent::TranscriptEntry) -> StepRow {
+		let id = e.call_id.clone().unwrap_or_else(|| format!("{}-{}", e.tool_name.as_deref().unwrap_or("tool"), e.detail.len()));
+		let args: serde_json::Value = e.tool_args.as_deref().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+		let meta = self.step_meta.get(&id).cloned().unwrap_or_default();
+		let thumb = e.image_png.as_ref().map(|png| {
+			let key = format!("step:{id}:{}", png.len());
+			self.thumbs
+				.entry(key.clone())
+				.or_insert_with(|| {
+					let img = image::load_from_memory(png).map(|i| i.to_rgba8()).unwrap_or_else(|_| image::RgbaImage::new(1, 1));
+					ctx.load_texture(key, egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()), egui::TextureOptions::LINEAR)
+				})
+				.clone()
+		});
+		let place = meta.place.or_else(|| place_from_args(&args));
+		let result = if e.detail.is_empty() { e.text.clone() } else { e.detail.clone() };
+		let stopped = e.tool_ok == Some(false) && super::steps::says_stopped(&result);
+		StepRow { id, name: e.tool_name.clone().unwrap_or_else(|| "tool".into()), args, result, ok: e.tool_ok, took: meta.took, since: None, thumb, place, stopped }
+	}
+}
+
+/// A step of the running turn.
+fn live_step(s: &Step) -> StepRow {
+	StepRow {
+		id: s.call_id.clone(),
+		name: s.name.clone(),
+		args: s.args.clone(),
+		result: s.summary.clone(),
+		ok: s.ok,
+		took: s.took,
+		since: (s.ok.is_none() && !s.stopped).then_some(s.started),
+		thumb: s.thumb.clone(),
+		place: s.place.clone().or_else(|| place_from_args(&s.args)),
+		stopped: s.stopped || (s.ok == Some(false) && super::steps::says_stopped(&s.summary)),
+	}
+}
+
+/// The page (and region) a call names, if any.
+fn place_from_args(args: &serde_json::Value) -> Option<Place> {
+	let page = args.get("page")?.as_u64()? as u32;
+	let f = |k: &str| args.get("region").and_then(|r| r.get(k)).and_then(serde_json::Value::as_f64);
+	let region = match (f("x"), f("y"), f("w"), f("h")) {
+		(Some(x), Some(y), Some(w), Some(h)) if w > 0.0 && h > 0.0 => (x, y, w, h),
+		_ => (0.0, 0.0, 1.0, 1.0),
+	};
+	Some(Place { drawing: None, page, region })
+}
+
+/// Draw a run of saved steps as one group and start a new run.
+fn flush_steps(ui: &mut egui::Ui, p: &Palette, sheet: &dyn Fn(u32) -> Option<String>, run: &mut Vec<StepRow>, place: &mut Option<Place>) {
+	if run.is_empty() {
+		return;
+	}
+	let salt = run[0].id.clone();
+	step_group(ui, &mut StepsCx { p, sheet, jump: place }, salt, run, false);
+	run.clear();
+}
+
+/// A turn the estimator stopped: one quiet line.
+fn stopped_note(ui: &mut egui::Ui, p: &Palette) {
+	ui.add_space(2.0);
+	let mut job = egui::text::LayoutJob::default();
+	let style = ui.style().clone();
+	for rt in [
+		RichText::new(format!("{}  ", i::SQUARE)).font(theme::icon_font(11.0)).color(p.muted),
+		RichText::new("Stopped").font(theme::medium(12.0)).color(p.text2),
+		RichText::new("  · undo removes anything it added").size(11.5).color(p.muted),
+	] {
+		rt.append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::Center);
+	}
+	egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() }).show(ui, |ui| ui.add(egui::Label::new(job).wrap()));
+}
+
+/// A turn that ended in an error: a calm one-line note; the whole message on hover.
+fn error_note(ui: &mut egui::Ui, p: &Palette, e: &str) {
+	let first = e.trim().lines().next().unwrap_or("").trim();
+	let longer = e.trim() != first || first.chars().count() > 160;
+	let r = egui::Frame::new()
+		.fill(p.danger.gamma_multiply(0.08))
+		.stroke(egui::Stroke::new(1.0, p.danger.gamma_multiply(0.35)))
+		.corner_radius(6)
+		.inner_margin(egui::Margin::symmetric(10, 7))
+		.show(ui, |ui| {
+			ui.set_width(ui.available_width());
+			ui.horizontal(|ui| {
+				ui.label(RichText::new(i::CIRCLE_ALERT).font(theme::icon_font(13.0)).color(p.danger));
+				ui.add(egui::Label::new(RichText::new(short(first, 160)).size(12.5).color(p.text)).truncate());
+			});
+		})
+		.response;
+	if longer {
+		r.on_hover_text(e);
 	}
 }
 

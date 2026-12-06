@@ -3,7 +3,8 @@
 //! Port of construction.live `visionCoords.ts`, plus the Qwen3-VL dialect.
 //!
 //! - Gemini: `box_2d [ymin, xmin, ymax, xmax]` on a 0–1000 grid ([y, x] order).
-//! - Qwen3-VL family: `bbox_2d [x1, y1, x2, y2]` on a 0–1000 grid ([x, y] order).
+//! - Qwen3-VL and later Qwen (3.x, 4, …): `bbox_2d [x1, y1, x2, y2]` on a 0–1000
+//!   grid ([x, y] order).
 //! - Claude, GPT, Qwen2.5-VL and unknown models: absolute pixels of the image
 //!   as the model sees it, so we size the image so the model never resizes it.
 //!
@@ -26,7 +27,9 @@ pub enum Family {
 	Gemini,
 	Anthropic,
 	OpenAi,
+	/// Qwen 3 and later (3.x, 4, …): 0–1000 grid, 32 px vision tokens.
 	Qwen3,
+	/// Qwen2 / Qwen2.5-VL: absolute pixels, 28 px vision tokens.
 	Qwen25,
 	Other,
 }
@@ -45,13 +48,20 @@ pub fn family_of(model_id: &str) -> Family {
 	if id.contains("gpt-") || id.starts_with("openai/") || id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") {
 		return Family::OpenAi;
 	}
-	if id.contains("qwen2.5") || id.contains("qwen2_5") {
-		return Family::Qwen25;
-	}
-	if id.contains("qwen3") || id.contains("qwen-3") {
-		return Family::Qwen3;
+	if let Some(major) = qwen_major(&id) {
+		return if major >= 3 { Family::Qwen3 } else { Family::Qwen25 };
 	}
 	Family::Other
+}
+
+/// Major version after "qwen" in a lower-cased id: "qwen4-35b-a3b", "qwen-4",
+/// "qwen 4", "qwen_3", "qwen3.8-27b", "qwen2.5-vl" (separators `-`, `_`, ` `, `/`).
+fn qwen_major(id: &str) -> Option<u32> {
+	id.match_indices("qwen").find_map(|(i, _)| {
+		let rest = id[i + 4..].trim_start_matches(['-', '_', ' ', '/']);
+		let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+		digits.parse().ok()
+	})
 }
 
 /// Which convention to ask this model for.
@@ -233,9 +243,19 @@ const CLAUDE_MAX_TOKENS: u64 = 1568;
 const CLAUDE_PATCH: u32 = 28;
 const OPENAI_MAX_EDGE: u32 = 6000;
 const OPENAI_MAX_PIXELS: f64 = 10_240_000.0;
-/// Qwen-VL vision towers work on 28 px patches (14 px × 2 merge) — llama.cpp
-/// resizes to multiples of it, so we send exact multiples.
-const QWEN_PATCH: u32 = 28;
+/// Qwen vision towers resize to multiples of one vision token, so we send exact
+/// multiples: Qwen2/2.5-VL 28 px (14 px patch × 2 merge), Qwen3-VL and later
+/// 32 px (16 px patch × 2 merge).
+const QWEN25_PATCH: u32 = 28;
+const QWEN3_PATCH: u32 = 32;
+
+fn qwen_patch(f: Family) -> u32 {
+	if f == Family::Qwen25 {
+		QWEN25_PATCH
+	} else {
+		QWEN3_PATCH
+	}
+}
 /// Keep local vision prompts affordable: ~1.6 MP is ~2000 image tokens on Qwen.
 const LOCAL_MAX_PIXELS: f64 = 1_600_000.0;
 
@@ -300,9 +320,10 @@ pub fn image_fit(model_id: &str, w: u32, h: u32) -> (u32, u32) {
 	match family_of(model_id) {
 		Family::Gemini => (w, h),
 		Family::OpenAi => fit_within(w, h, OPENAI_MAX_EDGE, OPENAI_MAX_PIXELS),
-		Family::Qwen3 | Family::Qwen25 => {
+		f @ (Family::Qwen3 | Family::Qwen25) => {
+			let patch = qwen_patch(f);
 			let (fw, fh) = fit_within(w, h, u32::MAX, LOCAL_MAX_PIXELS);
-			((fw / QWEN_PATCH).max(1) * QWEN_PATCH, (fh / QWEN_PATCH).max(1) * QWEN_PATCH)
+			((fw / patch).max(1) * patch, (fh / patch).max(1) * patch)
 		}
 		Family::Anthropic | Family::Other => claude_resized_size(w, h),
 	}
@@ -313,7 +334,10 @@ pub fn safe_max_edge(model_id: &str, preferred: u32) -> u32 {
 	match family_of(model_id) {
 		Family::Gemini => preferred,
 		Family::OpenAi => preferred.min(OPENAI_MAX_EDGE),
-		Family::Qwen3 | Family::Qwen25 => preferred.min(((LOCAL_MAX_PIXELS.sqrt() as u32) / QWEN_PATCH) * QWEN_PATCH),
+		f @ (Family::Qwen3 | Family::Qwen25) => {
+			let patch = qwen_patch(f);
+			preferred.min(((LOCAL_MAX_PIXELS.sqrt() as u32) / patch) * patch)
+		}
 		Family::Anthropic | Family::Other => preferred.min(((CLAUDE_MAX_TOKENS as f64).sqrt() as u32) * CLAUDE_PATCH),
 	}
 }
@@ -334,6 +358,29 @@ mod tests {
 		assert_eq!(dialect_for("Qwen3.8-27B-Q4_K_M"), Dialect::Grid1000Xy);
 		assert_eq!(dialect_for("qwen2.5-vl-7b"), Dialect::Pixel);
 		assert_eq!(dialect_for("google/gemma-4-27b"), Dialect::Pixel);
+	}
+
+	#[test]
+	fn qwen3_and_later_use_the_grid() {
+		for id in ["qwen4-35b-a3b", "Qwen4-35B-A3B-UD-IQ4_XS", "qwen-4", "Qwen 4 35B-A3B", "makeos/qwen4-35b-a3b", "qwen3-vl-8b", "qwen3.8-27b", "Qwen3.5-122B-A10B", "qwen_3"] {
+			assert_eq!(dialect_for(id), Dialect::Grid1000Xy, "{id}");
+			assert_eq!(family_of(id), Family::Qwen3, "{id}");
+		}
+		for id in ["qwen2.5-vl-7b", "Qwen2_5-VL-72B", "qwen2-vl-7b", "qwen-2.5-vl"] {
+			assert_eq!(dialect_for(id), Dialect::Pixel, "{id}");
+			assert_eq!(family_of(id), Family::Qwen25, "{id}");
+		}
+		assert_eq!(family_of("qwq-32b"), Family::Other);
+	}
+
+	#[test]
+	fn qwen_patch_follows_the_generation() {
+		let (w, h) = image_fit("qwen4-35b-a3b", 1000, 700);
+		assert_eq!((w % 32, h % 32), (0, 0));
+		let (w, h) = image_fit("qwen2.5-vl-7b", 1000, 700);
+		assert_eq!((w % 28, h % 28), (0, 0));
+		assert_eq!(safe_max_edge("qwen4-35b-a3b", 4000) % 32, 0);
+		assert_eq!(safe_max_edge("qwen2.5-vl-7b", 4000) % 28, 0);
 	}
 
 	#[test]
@@ -363,7 +410,7 @@ mod tests {
 	#[test]
 	fn qwen_fit_is_patch_aligned() {
 		let (w, h) = image_fit("qwen3.8-27b", 3400, 2200);
-		assert_eq!((w % 28, h % 28), (0, 0));
+		assert_eq!((w % 32, h % 32), (0, 0));
 		assert!((w as f64 * h as f64) <= 1_600_000.0);
 	}
 }

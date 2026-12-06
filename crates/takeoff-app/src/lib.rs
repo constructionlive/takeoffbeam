@@ -2,6 +2,7 @@
 
 pub mod ai_panel;
 pub mod app;
+pub mod brand;
 pub mod canvas;
 pub mod crash;
 pub mod docstate;

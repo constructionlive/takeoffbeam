@@ -3,8 +3,10 @@
 //! Works against llama-server, the construction.live desktop gateway, or any
 //! OpenAI-style endpoint.
 
-use std::io::{BufRead, BufReader};
+use std::cell::RefCell;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -145,15 +147,63 @@ fn endpoint(base: &str, path: &str) -> String {
 	format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
 }
 
-fn request(p: &ProviderConfig, body: &Value, timeout: Option<Duration>) -> Result<reqwest::blocking::Response, String> {
-	let mut req = client(timeout)?.post(endpoint(&p.base_url, "chat/completions")).json(body);
+thread_local! {
+	/// The Stop button of the turn this thread works for (see [`set_thread_cancel`]).
+	static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Model calls made on this thread give up (closing their connection, so the
+/// server stops generating) within ~50 ms of `cancel` being set.
+pub fn set_thread_cancel(cancel: Option<Arc<AtomicBool>>) {
+	CANCEL.with(|c| *c.borrow_mut() = cancel);
+}
+
+/// This thread's Stop flag, to hand to worker threads it starts.
+pub fn thread_cancel() -> Option<Arc<AtomicBool>> {
+	CANCEL.with(|c| c.borrow().clone())
+}
+
+fn thread_cancelled() -> bool {
+	CANCEL.with(|c| c.borrow().as_ref().is_some_and(|c| c.load(Ordering::Relaxed)))
+}
+
+/// How often an in-flight call looks at the Stop flag.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+/// Run a request to completion, or drop it (aborting the HTTP connection)
+/// as soon as `cancelled` says so: then "cancelled".
+fn run_cancellable<T>(cancelled: &dyn Fn() -> bool, fut: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+	if cancelled() {
+		return Err("cancelled".into());
+	}
+	let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("could not start the HTTP runtime: {e}"))?;
+	let mut fut = Box::pin(fut);
+	rt.block_on(async {
+		loop {
+			if let Ok(r) = tokio::time::timeout(CANCEL_POLL, &mut fut).await {
+				return r;
+			}
+			if cancelled() {
+				return Err("cancelled".into());
+			}
+		}
+	})
+}
+
+async fn request(p: &ProviderConfig, body: &Value, timeout: Option<Duration>) -> Result<reqwest::Response, String> {
+	let mut b = reqwest::Client::builder().connect_timeout(Duration::from_secs(20));
+	if let Some(t) = timeout {
+		b = b.timeout(t);
+	}
+	let client = b.build().map_err(|e| format!("could not set up the HTTP client: {e}"))?;
+	let mut req = client.post(endpoint(&p.base_url, "chat/completions")).json(body);
 	if let Some(k) = p.api_key.as_deref().filter(|k| !k.is_empty()) {
 		req = req.bearer_auth(k);
 	}
-	let resp = req.send().map_err(|e| format!("could not reach the model server at {}: {e}", p.base_url))?;
+	let resp = req.send().await.map_err(|e| format!("could not reach the model server at {}: {e}", p.base_url))?;
 	if !resp.status().is_success() {
 		let status = resp.status();
-		let body = resp.text().unwrap_or_default();
+		let body = resp.text().await.unwrap_or_default();
 		let msg = serde_json::from_str::<Value>(&body)
 			.ok()
 			.and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_string))
@@ -186,30 +236,31 @@ pub fn stream(
 		body["max_tokens"] = json!(8192);
 		body["chat_template_kwargs"] = json!({ "enable_thinking": crate::local_thinking() });
 	}
-	let resp = request(p, &body, None)?;
-	let mut asm = StreamAssembler::default();
-	let mut reader = BufReader::new(resp);
-	let mut line = String::new();
-	loop {
-		if cancel.load(Ordering::Relaxed) {
-			return Err("cancelled".into());
-		}
-		line.clear();
-		match reader.read_line(&mut line) {
-			Ok(0) => break,
-			Ok(_) => {
-				let (deltas, done) = asm.line(&line);
+	let cancelled = || cancel.load(Ordering::Relaxed) || thread_cancelled();
+	let out = run_cancellable(&cancelled, async {
+		let mut resp = request(p, &body, None).await?;
+		let mut asm = StreamAssembler::default();
+		let mut buf: Vec<u8> = Vec::new();
+		'read: while let Some(chunk) = resp.chunk().await.map_err(|e| format!("stream interrupted: {e}"))? {
+			buf.extend_from_slice(&chunk);
+			while let Some(at) = buf.iter().position(|b| *b == b'\n') {
+				let line: Vec<u8> = buf.drain(..=at).collect();
+				let (deltas, done) = asm.line(&String::from_utf8_lossy(&line));
 				for d in deltas {
 					on_delta(d);
 				}
 				if done {
-					break;
+					break 'read;
 				}
 			}
-			Err(e) => return Err(format!("stream interrupted: {e}")),
 		}
-	}
-	let out = asm.finish();
+		if !buf.is_empty() {
+			for d in asm.line(&String::from_utf8_lossy(&buf)).0 {
+				on_delta(d);
+			}
+		}
+		Ok(asm.finish())
+	})?;
 	if let Some(err) = out.finish_reason.as_deref().and_then(|f| f.strip_prefix("error: ")) {
 		return Err(format!("model error: {err}"));
 	}
@@ -231,8 +282,10 @@ pub fn complete_with(p: &ProviderConfig, messages: &[Value], max_tokens: Option<
 	if no_think {
 		body["chat_template_kwargs"] = json!({ "enable_thinking": false });
 	}
-	let resp = request(p, &body, Some(Duration::from_secs(600)))?;
-	let v: Value = resp.json().map_err(|e| format!("bad response from model server: {e}"))?;
+	let v: Value = run_cancellable(&thread_cancelled, async {
+		let resp = request(p, &body, Some(Duration::from_secs(600))).await?;
+		resp.json::<Value>().await.map_err(|e| format!("bad response from model server: {e}"))
+	})?;
 	let text = v.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").to_string();
 	let pt = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
 	let ct = v.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);

@@ -1131,7 +1131,7 @@ fn run_cli(
 					let _ = child.lock().kill();
 					break;
 				}
-				std::thread::sleep(Duration::from_millis(150));
+				std::thread::sleep(Duration::from_millis(50));
 			}
 		});
 	}
@@ -1164,13 +1164,14 @@ fn run_cli(
 					Ev::ToolStarted { id, name, args } => {
 						out.produced = true;
 						out.steps += 1;
-						foreign.push((id.clone(), name.clone(), args.clone()));
+						// The text so far came before this call (text streamed while it runs comes after).
+						let text_before = std::mem::take(&mut *pending.lock());
+						foreign.push((id.clone(), name.clone(), args.clone(), text_before));
 						let _ = tx.send(AgentEvent::ToolStarted { call_id: id, name, args });
 					}
 					Ev::ToolFinished { id, ok, summary } => {
 						let Some(pos) = foreign.iter().position(|f| f.0 == id) else { continue };
-						let (id, name, args) = foreign.remove(pos);
-						let text_before = std::mem::take(&mut *pending.lock());
+						let (id, name, args, text_before) = foreign.remove(pos);
 						let mut s = session.lock();
 						s.messages.push(Msg::Assistant { text: text_before, reasoning: String::new(), tool_calls: vec![ToolCall { id: id.clone(), name: name.clone(), arguments: args.to_string() }] });
 						s.messages.push(Msg::Tool { call_id: id.clone(), name: name.clone(), text: summary.clone(), ok, images: vec![], image_captions: vec![], thumb: None });

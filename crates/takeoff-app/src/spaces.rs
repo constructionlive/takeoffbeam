@@ -129,6 +129,7 @@ impl SpacesPanel {
 			widgets::section_label(ui, p, "Spaces");
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 				ui.menu_button(RichText::new(format!("{}  New", i::PLUS)).size(12.5), |ui| {
+					crate::theme::menu_rows(ui);
 					if ui.button(format!("{}  Draw a space", Tool::Space.icon())).on_hover_text(Tool::Space.hint()).clicked() {
 						canvas.set_tool(Tool::Space);
 						ui.close();
@@ -150,6 +151,7 @@ impl SpacesPanel {
 				ui.add_space(*depth as f32 * 14.0);
 				let id = s.id.clone();
 				ui.menu_button(RichText::new(i::SQUARE).font(theme::icon_font(14.0)).color(hex(&s.color)), |ui| {
+					crate::theme::menu_rows(ui);
 					if let Some(c) = crate::right_panel::color_row(ui, &s.color) {
 						doc.doc.lock().edit("Space color", |d| {
 							if let Some(x) = d.spaces.iter_mut().find(|x| x.id == id) {

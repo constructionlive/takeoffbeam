@@ -123,9 +123,12 @@ impl ToolCtx {
 fn parallel<T: Sync, R: Send>(items: &[T], workers: usize, cancel: &(dyn Fn() -> bool + Sync), f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
 	let next = AtomicUsize::new(0);
 	let out: StdMutex<Vec<Option<R>>> = StdMutex::new((0..items.len()).map(|_| None).collect());
+	// Workers' model calls stop with the turn too.
+	let stop = llm::thread_cancel();
 	std::thread::scope(|s| {
 		for _ in 0..workers.max(1).min(items.len().max(1)) {
 			s.spawn(|| loop {
+				llm::set_thread_cancel(stop.clone());
 				let i = next.fetch_add(1, Ordering::Relaxed);
 				if i >= items.len() || cancel() {
 					break;
@@ -488,6 +491,11 @@ pub fn parse_dimension_text(raw: &str) -> Option<ParsedDimension> {
 			}
 		}
 	}
+	// Several numbers in one run ("1500 1300", "979 164 865") are separate
+	// dimensions the PDF merged into one text run, not one long dimension.
+	if t.split_whitespace().filter(|w| w.chars().any(|c| c.is_ascii_digit())).count() > 1 {
+		return None;
+	}
 	// Bare number (allow two non-digit chars around, like the platform).
 	let digits: String = t.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',').collect();
 	let others = t.chars().filter(|c| !(c.is_ascii_digit() || *c == '.' || *c == ',')).count();
@@ -525,6 +533,286 @@ fn comparable(d: &ParsedDimension) -> Option<(u8, f64)> {
 		"mm" => Some((1, d.value / 1000.0)),
 		_ => None,
 	}
+}
+
+// ── calibrate stage A: which printed dimensions to try ─────────────────────
+
+/// Candidates stage B reads; the vote picks the scale most of them agree on.
+const STAGE_A_PICKS: usize = 8;
+/// Words that make a nearby number a level / elevation, not a dimension.
+const ELEVATION_WORDS: [&str; 17] =
+	["level", "lvl", "rl", "ffl", "fl", "sfl", "ssl", "el", "elev", "elevation", "tos", "tow", "tof", "bos", "usb", "datum", "geodetic"];
+
+/// Real length per paper length of a printed scale callout: "1 : 50" → 50,
+/// "SCALE: 1/4\" = 1'-0\"" → 48, "1\" = 20'" → 240.
+pub fn parse_scale_callout(text: &str) -> Option<f64> {
+	let t = text.replace(['‘', '’', '′'], "'").replace(['“', '”', '″'], "\"");
+	if let Some((l, r)) = t.split_once('=') {
+		let inches = |s: &str| {
+			let d = parse_dimension_text(s.trim())?;
+			match (d.unit_known, d.unit.as_str()) {
+				(true, "in") => Some(d.value),
+				(true, "ft") => Some(d.value * 12.0),
+				_ => None,
+			}
+		};
+		let (paper, real) = (inches(l)?, inches(r)?);
+		return (paper > 0.0 && real > paper).then(|| real / paper);
+	}
+	let colon = t.find(':')?;
+	let left = t[..colon].trim_end();
+	// "1" standing alone before the colon (not "11:30", not "A1:").
+	if !left.ends_with('1') || left[..left.len() - 1].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '.') {
+		return None;
+	}
+	let right = t[colon + 1..].trim_start();
+	let digits: String = right.chars().take_while(|c| c.is_ascii_digit()).collect();
+	let n: f64 = digits.parse().ok()?;
+	let after_ok = right[digits.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric() && c != ':');
+	(n >= 2.0 && after_ok).then_some(n)
+}
+
+/// Value in millimetres (unit-less numbers as their guessed unit).
+fn in_mm(d: &ParsedDimension) -> Option<f64> {
+	let f = match d.unit.as_str() {
+		"mm" => 1.0,
+		"cm" => 10.0,
+		"m" => 1000.0,
+		"in" => 25.4,
+		"ft" => 304.8,
+		_ => return None,
+	};
+	Some(d.value * f)
+}
+
+/// Gap between two boxes (x, y, w, h), in the boxes' units (0 when they overlap).
+fn box_gap(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> f64 {
+	let dx = (b.0 - (a.0 + a.2)).max(a.0 - (b.0 + b.2)).max(0.0);
+	let dy = (b.1 - (a.1 + a.3)).max(a.1 - (b.1 + b.3)).max(0.0);
+	dx.hypot(dy)
+}
+
+/// A level or elevation, not a dimension: over 100 m (no building dimension
+/// is; "237800" on a section is the level's height), or a level word
+/// ("Level 2", RL, FFL, EL, T.O.S.) printed right beside it.
+/// `cand`: the candidate's box; `runs`: every text run; boxes in paper points.
+pub fn looks_like_elevation(d: &ParsedDimension, cand: (f64, f64, f64, f64), runs: &[(String, (f64, f64, f64, f64))]) -> bool {
+	if in_mm(d).is_some_and(|mm| mm > 100_000.0) {
+		return true;
+	}
+	let near = cand.3.max(cand.2.min(cand.3 * 4.0)) * 2.5;
+	runs.iter().any(|(text, rect)| {
+		*rect != cand
+			&& box_gap(cand, *rect) <= near
+			&& {
+				let t = text.to_lowercase();
+				// "Level 2", "EL.+12.5" and dotted "T.O.S." alike.
+				t.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ELEVATION_WORDS.contains(&w))
+					|| t.split_whitespace().any(|w| ELEVATION_WORDS.contains(&w.replace('.', "").as_str()))
+			}
+	})
+}
+
+/// Vector evidence that a text labels a dimension, 0–3: 1 for a dimension
+/// line parallel to the text, right beside it and longer than it (pieces
+/// broken around the text count together), plus 1 for each side of the text
+/// where a crossing line (extension line or tick) cuts that line.
+/// `rect` and `segs` in paper points.
+pub fn dimension_evidence(rect: (f64, f64, f64, f64), segs: &[((f64, f64), (f64, f64))]) -> u8 {
+	dimension_line(rect, segs).map_or(0, |l| l.2)
+}
+
+/// The dimension line beside a text, as [`dimension_evidence`] finds it:
+/// its two ends (paper points) and the evidence score (1–3). With a score
+/// of 3 both ends meet a crossing line, so the ends are the measured span.
+pub fn dimension_line(rect: (f64, f64, f64, f64), segs: &[((f64, f64), (f64, f64))]) -> Option<((f64, f64), (f64, f64), u8)> {
+	let horizontal = rect.2 >= rect.3;
+	// Along / across the text's reading direction.
+	let (len, thick) = if horizontal { (rect.2, rect.3) } else { (rect.3, rect.2) };
+	let (ca, cx) = if horizontal { (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0) } else { (rect.1 + rect.3 / 2.0, rect.0 + rect.2 / 2.0) };
+	let split = |p: (f64, f64)| if horizontal { (p.0, p.1) } else { (p.1, p.0) };
+	let band = thick * 1.6 + 3.0;
+	// Parallel segments near the text, grouped by their offset across it.
+	let mut groups: Vec<(f64, f64, f64)> = Vec::new(); // (offset, from, to)
+	for (a, b) in segs {
+		let ((a0, a1), (b0, b1)) = (split(*a), split(*b));
+		let (da, dx) = (b0 - a0, b1 - a1);
+		if da.abs() < 1e-9 || dx.abs() > da.abs() * 0.09 {
+			continue; // not parallel (more than ~5°)
+		}
+		let off = (a1 + b1) / 2.0;
+		if (off - cx).abs() > band {
+			continue;
+		}
+		let (lo, hi) = (a0.min(b0), a0.max(b0));
+		if hi < ca - len * 40.0 || lo > ca + len * 40.0 {
+			continue;
+		}
+		match groups.iter_mut().find(|g| (g.0 - off).abs() <= 1.0 && lo <= g.2 + len * 1.5 && hi >= g.1 - len * 1.5) {
+			Some(g) => {
+				g.1 = g.1.min(lo);
+				g.2 = g.2.max(hi);
+			}
+			None => groups.push((off, lo, hi)),
+		}
+	}
+	let line = groups.iter().filter(|g| g.1 <= ca && g.2 >= ca && g.2 - g.1 >= len * 1.2).min_by(|x, y| (x.0 - cx).abs().total_cmp(&(y.0 - cx).abs()))?;
+	let (off, from, to) = *line;
+	let tol = 2.5;
+	// Where crossing lines (extension lines, ticks; steeper than ~40° to the
+	// dimension line) cut it. In a chain of dimensions the span of this text
+	// runs between the nearest cut on each side of it.
+	let cuts: Vec<f64> = segs
+		.iter()
+		.filter_map(|(a, b)| {
+			let ((a0, a1), (b0, b1)) = (split(*a), split(*b));
+			let (da, dx) = ((b0 - a0).abs(), (b1 - a1).abs());
+			if dx < 1e-9 || da > dx * 1.2 {
+				return None;
+			}
+			let (lo, hi) = (a1.min(b1), a1.max(b1));
+			if lo > off + tol || hi < off - tol {
+				return None;
+			}
+			let t = ((off - a1) / (b1 - a1)).clamp(0.0, 1.0);
+			let at = a0 + (b0 - a0) * t;
+			(at >= from - tol && at <= to + tol).then_some(at)
+		})
+		.collect();
+	let inner = len * 0.5;
+	let left = cuts.iter().copied().filter(|a| *a < ca - inner).max_by(f64::total_cmp);
+	let right = cuts.iter().copied().filter(|a| *a > ca + inner).min_by(f64::total_cmp);
+	let unsplit = |along: f64| if horizontal { (along, off) } else { (off, along) };
+	Some((unsplit(left.unwrap_or(from)), unsplit(right.unwrap_or(to)), 1 + left.is_some() as u8 + right.is_some() as u8))
+}
+
+/// Dimensions measured from the drawing's own lines: every candidate (levels
+/// out) whose dimension line has a crossing line on both sides of its text.
+/// Exact where it applies, and free; the vote sorts out misreads.
+fn vector_resolved(cands: &[DimCandidate], runs: &[(String, (f64, f64, f64, f64))], segs: &[((f64, f64), (f64, f64))], w_pt: f64, h_pt: f64) -> Vec<Resolved> {
+	let runs_pt: Vec<(String, (f64, f64, f64, f64))> = runs.iter().map(|(t, r)| (t.clone(), (r.0 * w_pt, r.1 * h_pt, r.2 * w_pt, r.3 * h_pt))).collect();
+	cands
+		.iter()
+		.filter_map(|c| {
+			let b = ((c.cx - c.w / 2.0) * w_pt, (c.cy - c.h / 2.0) * h_pt, c.w * w_pt, c.h * h_pt);
+			if looks_like_elevation(&c.parsed, b, &runs_pt) {
+				return None;
+			}
+			let (a, z, 3) = dimension_line(b, segs)? else { return None };
+			let (p1, p2) = (Point { x: a.0 / w_pt, y: a.1 / h_pt }, Point { x: z.0 / w_pt, y: z.1 / h_pt });
+			let span_pt = point_distance_px(p1, p2, w_pt, h_pt);
+			(span_pt >= 12.0).then(|| Resolved { c: DimCandidate { text: c.text.clone(), parsed: c.parsed.clone(), cx: c.cx, cy: c.cy, w: c.w, h: c.h }, p1, p2, span_pt })
+		})
+		.collect()
+}
+
+/// Ratio of real length to paper length a resolved dimension implies.
+fn implied_ratio(r: &Resolved) -> Option<f64> {
+	in_mm(&r.c.parsed).map(|mm| mm / (r.span_pt * 25.4 / 72.0))
+}
+
+/// The dimension most others agree with (units per paper point, within 3%).
+/// The sheet's printed scale counts as one more witness; ties go to the
+/// longest span (most precise). Returns (index, how many agree incl. itself).
+fn vote(resolved: &[Resolved], printed: Option<f64>) -> Option<(usize, usize)> {
+	let upp = |r: &Resolved| comparable(&r.c.parsed).map(|(fam, v)| (fam, v / r.span_pt));
+	let mut best: Option<(usize, usize, usize)> = None; // (index, votes, agree)
+	for (i, r) in resolved.iter().enumerate() {
+		let Some((fam, u)) = upp(r) else { continue };
+		let agree = resolved.iter().filter(|o| upp(o).is_some_and(|(f2, u2)| f2 == fam && ((u2 - u) / u).abs() <= 0.03)).count();
+		let witness = printed.zip(implied_ratio(r)).is_some_and(|(k, got)| (got / k - 1.0).abs() <= 0.03) as usize;
+		let votes = agree + witness;
+		let better = match best {
+			None => true,
+			Some((b, bv, _)) => votes > bv || (votes == bv && r.span_pt > resolved[b].span_pt),
+		};
+		if better {
+			best = Some((i, votes, agree));
+		}
+	}
+	let (i, _, agree) = best?;
+	// Within the agreeing group, the longest span near its median (a 3% band
+	// lets one edge member be 3% off; the median is the group's best guess).
+	let (fam, u) = upp(&resolved[i])?;
+	let mut group: Vec<(usize, f64)> =
+		resolved.iter().enumerate().filter_map(|(j, o)| upp(o).filter(|(f2, u2)| *f2 == fam && ((u2 - u) / u).abs() <= 0.03).map(|x| (j, x.1))).collect();
+	group.sort_by(|a, b| a.1.total_cmp(&b.1));
+	let median = group[group.len() / 2].1;
+	let pick = group
+		.iter()
+		.filter(|(_, v)| ((v - median) / median).abs() <= 0.01)
+		.max_by(|a, b| resolved[a.0].span_pt.total_cmp(&resolved[b.0].span_pt))
+		.map_or(i, |g| g.0);
+	Some((pick, agree))
+}
+
+/// Do the dimensions measured from the line work settle the scale on their
+/// own? Yes when the largest agreeing group is at least 3 strong and twice
+/// any group that disagrees with it (a small sheet: 2 that agree and none
+/// against, or 2 that agree with the printed scale).
+fn lines_settle_it(measured: &[Resolved], printed: Option<f64>) -> bool {
+	let Some((best, agree)) = vote(measured, printed) else { return false };
+	let u = |r: &Resolved| comparable(&r.c.parsed).map(|(f, v)| (f, v / r.span_pt));
+	let Some((fam, ub)) = u(&measured[best]) else { return false };
+	let agrees = |a: (u8, f64), b: (u8, f64)| a.0 == b.0 && ((a.1 - b.1) / b.1).abs() <= 0.03;
+	let others: Vec<&Resolved> = measured.iter().filter(|r| u(r).is_none_or(|x| !agrees(x, (fam, ub)))).collect();
+	let rival = others.iter().filter_map(|r| u(r)).map(|x| others.iter().filter(|o| u(o).is_some_and(|y| agrees(y, x))).count()).max().unwrap_or(0);
+	let printed_ok = printed.zip(implied_ratio(&measured[best])).is_some_and(|(k, got)| (got / k - 1.0).abs() <= 0.03);
+	(agree >= 3 && agree >= rival * 2) || (agree >= 2 && (rival == 0 || printed_ok) && agree > rival)
+}
+
+/// Rank stage-A candidates and pick up to `max` spread over the sheet:
+/// elevations out; then dimensions in a detail drawn at the sheet's main
+/// printed scale first, then the ones with the most vector evidence, then
+/// the longest. `runs`: every text run (page fractions); `segs` in points.
+fn pick_candidates(cands: Vec<DimCandidate>, runs: &[(String, (f64, f64, f64, f64))], segs: &[((f64, f64), (f64, f64))], w_pt: f64, h_pt: f64, max: usize) -> (Vec<DimCandidate>, Option<f64>) {
+	let pt = |r: (f64, f64, f64, f64)| (r.0 * w_pt, r.1 * h_pt, r.2 * w_pt, r.3 * h_pt);
+	let runs_pt: Vec<(String, (f64, f64, f64, f64))> = runs.iter().map(|(t, r)| (t.clone(), pt(*r))).collect();
+	// Printed scale callouts, and the sheet's most common one.
+	let callouts: Vec<(f64, f64, f64)> =
+		runs_pt.iter().filter_map(|(t, r)| parse_scale_callout(t).map(|k| (k, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0))).collect();
+	let main = {
+		let mut best: Option<(f64, usize)> = None;
+		for (k, _, _) in &callouts {
+			let n = callouts.iter().filter(|c| (c.0 - k).abs() < 1e-6).count();
+			if best.is_none_or(|b| n > b.1) {
+				best = Some((*k, n));
+			}
+		}
+		best.map(|b| b.0)
+	};
+	// A dimension belongs to the detail whose scale callout is nearest to it.
+	let at_main = |b: (f64, f64, f64, f64)| -> bool {
+		let (cx, cy) = (b.0 + b.2 / 2.0, b.1 + b.3 / 2.0);
+		let nearest = callouts.iter().min_by(|a, c| (a.1 - cx).hypot(a.2 - cy).total_cmp(&(c.1 - cx).hypot(c.2 - cy)));
+		match (nearest, main) {
+			(Some(n), Some(m)) => (n.0 - m).abs() < 1e-6,
+			_ => true,
+		}
+	};
+	let mut ranked: Vec<(bool, u8, f64, DimCandidate)> = cands
+		.into_iter()
+		.filter_map(|c| {
+			let b = pt((c.cx - c.w / 2.0, c.cy - c.h / 2.0, c.w, c.h));
+			if looks_like_elevation(&c.parsed, b, &runs_pt) {
+				return None;
+			}
+			let v = comparable(&c.parsed).map(|x| x.1).unwrap_or(0.0);
+			Some((at_main(b), dimension_evidence(b, segs), v, c))
+		})
+		.collect();
+	ranked.sort_by(|x, y| y.0.cmp(&x.0).then(y.1.cmp(&x.1)).then(y.2.total_cmp(&x.2)));
+	let mut picked: Vec<DimCandidate> = Vec::new();
+	for (_, _, _, c) in ranked {
+		if picked.len() >= max {
+			break;
+		}
+		if picked.iter().any(|p| (p.cx - c.cx).hypot(p.cy - c.cy) < 0.05) {
+			continue;
+		}
+		picked.push(c);
+	}
+	(picked, main)
 }
 
 #[derive(Deserialize)]
@@ -565,14 +853,13 @@ pub fn calibrate(ctx: &mut ToolCtx, a: CalibrateArgs) -> Result<ToolOutput, Stri
 	// Stage A: dimension texts. The PDF text layer first (free and exact),
 	// then a vision tile sweep when the sheet has no usable text.
 	let mut cands: Vec<DimCandidate> = Vec::new();
-	if let Ok(runs) = ctx.drawing.text_runs(page, None, 20_000) {
-		for r in runs {
-			if !is_pure_dimension(&r.text) || r.rect.2 <= 0.0 {
-				continue;
-			}
-			if let Some(pd) = parse_dimension_text(&r.text) {
-				cands.push(DimCandidate { text: r.text.clone(), parsed: pd, cx: r.rect.0 + r.rect.2 / 2.0, cy: r.rect.1 + r.rect.3 / 2.0, w: r.rect.2, h: r.rect.3 });
-			}
+	let runs: Vec<(String, (f64, f64, f64, f64))> = ctx.drawing.text_runs(page, None, 20_000).map(|rs| rs.into_iter().map(|r| (r.text, r.rect)).collect()).unwrap_or_default();
+	for (text, rect) in &runs {
+		if !is_pure_dimension(text) || rect.2 <= 0.0 {
+			continue;
+		}
+		if let Some(pd) = parse_dimension_text(text) {
+			cands.push(DimCandidate { text: text.clone(), parsed: pd, cx: rect.0 + rect.2 / 2.0, cy: rect.1 + rect.3 / 2.0, w: rect.2, h: rect.3 });
 		}
 	}
 	let known = cands.iter().filter(|c| c.parsed.unit_known).count();
@@ -613,81 +900,93 @@ pub fn calibrate(ctx: &mut ToolCtx, a: CalibrateArgs) -> Result<ToolOutput, Stri
 		ctx.sync_layers(None)?;
 		return Err(format!("No readable dimension annotations found on page {page}. Set the scale by hand: view a dimension, then set_scale with its two arrowhead points and value."));
 	}
-	// Prefer longer dimensions (better precision), spread over the sheet.
-	cands.sort_by(|x, y| {
-		let vx = comparable(&x.parsed).map(|c| c.1).unwrap_or(0.0);
-		let vy = comparable(&y.parsed).map(|c| c.1).unwrap_or(0.0);
-		vy.total_cmp(&vx)
-	});
-	let mut picked: Vec<DimCandidate> = Vec::new();
-	for c in cands {
-		if picked.len() >= 4 {
-			break;
-		}
-		if picked.iter().any(|p| (p.cx - c.cx).hypot(p.cy - c.cy) < 0.05) {
-			continue;
-		}
-		picked.push(c);
-	}
-	// Stage B: pin each candidate's two endpoints on a zoom window around it;
-	// candidates not resolved on the tight window get one wider look.
-	let max_edge = safe_max_edge(&p.model, 1400);
-	ctx.sync_layers(a.hidden_layers.as_deref())?;
-	let prompt_b = |text: &str, seen: (u32, u32)| -> String {
-		let scale = if dialect.is_grid() { "on the 0-1000 scale of THIS image".to_string() } else { format!("in absolute pixel coordinates of THIS {}x{}-pixel image (origin top-left, x right, y down)", seen.0, seen.1) };
-		format!(
-			"Near the center of this construction-drawing crop is a linear dimension whose text reads approximately \"{text}\". A dimension is drawn |<---->| : two thin EXTENSION LINES project out from the structure, and the dimension line runs BETWEEN them, terminated by an arrowhead (or tick slash) AT each extension line; the text sits above or beside the line and its width is NOT the span. Locate the two ENDPOINTS of the span this number measures — the exact points where the arrowheads/ticks touch the two extension lines (for a leader callout, the two feature points it labels). The endpoints are NEVER the ends of the text, and the true span is usually much wider than the text. Respond with ONLY JSON: {{\"p1\": {pair}, \"p2\": {pair}, \"text\": \"<the dimension text exactly as written>\"}} with coordinates {scale}. If both endpoints are NOT fully visible in this image, respond with null.",
-			pair = dialect.pair_spec()
-		)
-	};
+	// Elevations out; the sheet's main detail scale, vector evidence of a
+	// dimension line, then length (precision) decide which ones stage B reads.
 	let snap = ctx.snap_index(page).ok();
+	let segs_pt: Vec<((f64, f64), (f64, f64))> =
+		snap.as_ref().map(|i| i.segments.iter().map(|s| ((s.a.x * w_pt, s.a.y * h_pt), (s.b.x * w_pt, s.b.y * h_pt))).collect()).unwrap_or_default();
+	let measured = vector_resolved(&cands, &runs, &segs_pt, w_pt, h_pt);
+	let (picked, printed_scale) = pick_candidates(cands, &runs, &segs_pt, w_pt, h_pt, STAGE_A_PICKS);
+	// Enough dimensions measured from the line work agree: no need to look.
+	let from_lines = lines_settle_it(&measured, printed_scale);
 	let mut resolved: Vec<Resolved> = Vec::new();
-	let mut done = vec![false; picked.len()];
-	for mult in [1.0, 2.5] {
-		let todo: Vec<usize> = (0..picked.len()).filter(|i| !done[*i]).collect();
-		if todo.is_empty() {
-			break;
+	let mut refined = 0;
+	if from_lines {
+		source = "the drawing's dimension lines";
+		resolved = measured;
+	} else {
+		if picked.is_empty() {
+			ctx.sync_layers(None)?;
+			return Err(format!("Only level/elevation numbers found on page {page}, no dimensions. Set the scale by hand: view a dimension, then set_scale with its two arrowhead points and value."));
 		}
-		let mut windows: Vec<(usize, FracRect, Vec<u8>, (u32, u32))> = Vec::new();
-		for i in todo {
-			let c = &picked[i];
-			// Window side in page fractions: wide enough for the whole dimension.
-			let side = (c.w.max(c.h * w_pt / h_pt) * 10.0 * mult).clamp(0.06, 0.6);
-			let (fw, fh) = (side, (side * w_pt / h_pt).min(1.0));
-			let r = FracRect { x: c.cx - fw / 2.0, y: c.cy - fh / 2.0, w: fw, h: fh };
-			let rendered = ctx.drawing.render(page, 400.0, r, Some(max_edge)).map_err(|e| e.to_string())?;
-			let mut img = rendered.image;
-			let seen = image_fit(&p.model, img.width(), img.height());
-			if seen != img.dimensions() {
-				img = image::imageops::resize(&img, seen.0, seen.1, image::imageops::FilterType::Triangle);
+		// Stage B: pin each candidate's two endpoints on a zoom window around it;
+		// candidates not resolved on the tight window get one wider look.
+		let max_edge = safe_max_edge(&p.model, 1400);
+		ctx.sync_layers(a.hidden_layers.as_deref())?;
+		let prompt_b = |text: &str, seen: (u32, u32)| -> String {
+			let scale = if dialect.is_grid() { "on the 0-1000 scale of THIS image".to_string() } else { format!("in absolute pixel coordinates of THIS {}x{}-pixel image (origin top-left, x right, y down)", seen.0, seen.1) };
+			format!(
+				"Near the center of this construction-drawing crop is a linear dimension whose text reads approximately \"{text}\". A dimension is drawn |<---->| : two thin EXTENSION LINES project out from the structure, and the dimension line runs BETWEEN them, terminated by an arrowhead (or tick slash) AT each extension line; the text sits above or beside the line and its width is NOT the span. Locate the two ENDPOINTS of the span this number measures — the exact points where the arrowheads/ticks touch the two extension lines (for a leader callout, the two feature points it labels). The endpoints are NEVER the ends of the text, and the true span is usually much wider than the text. Respond with ONLY JSON: {{\"p1\": {pair}, \"p2\": {pair}, \"text\": \"<the dimension text exactly as written>\"}} with coordinates {scale}. If both endpoints are NOT fully visible in this image, respond with null.",
+				pair = dialect.pair_spec()
+			)
+		};
+		// Width (page fractions) of the window each resolved dimension was read on.
+		let mut windows_used: Vec<f64> = Vec::new();
+		let mut done = vec![false; picked.len()];
+		for mult in [1.0, 2.5] {
+			let todo: Vec<usize> = (0..picked.len()).filter(|i| !done[*i]).collect();
+			if todo.is_empty() {
+				break;
 			}
-			windows.push((i, rendered.region, png(&img), seen));
+			let mut windows: Vec<(usize, FracRect, Vec<u8>, (u32, u32))> = Vec::new();
+			for i in todo {
+				let c = &picked[i];
+				// Window side in page fractions: wide enough for the whole dimension.
+				let side = (c.w.max(c.h * w_pt / h_pt) * 10.0 * mult).clamp(0.06, 0.6);
+				let (fw, fh) = (side, (side * w_pt / h_pt).min(1.0));
+				let r = FracRect { x: c.cx - fw / 2.0, y: c.cy - fh / 2.0, w: fw, h: fh };
+				let rendered = ctx.drawing.render(page, 400.0, r, Some(max_edge)).map_err(|e| e.to_string())?;
+				let mut img = rendered.image;
+				let seen = image_fit(&p.model, img.width(), img.height());
+				if seen != img.dimensions() {
+					img = image::imageops::resize(&img, seen.0, seen.1, image::imageops::FilterType::Triangle);
+				}
+				windows.push((i, rendered.region, png(&img), seen));
+			}
+			let cancel = ctx.cancel.clone();
+			let replies = parallel(&windows, concurrency(&p), &move || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)), |(i, _, img, seen)| ask(&p, &prompt_b(&picked[*i].text, *seen), &[img]));
+			for ((i, region, _, seen), r) in windows.iter().zip(replies) {
+				let Some(Ok(text)) = r else { continue };
+				let Some(obj) = first_object(&text) else { continue };
+				let (Some(a1), Some(a2)) = (obj.get("p1").and_then(|v| dialect.pair_to_point(v)), obj.get("p2").and_then(|v| dialect.pair_to_point(v))) else { continue };
+				let to_page = |(x, y): (f64, f64)| {
+					let (fx, fy) = dialect.point_to_fractions(x, y, seen.0 as f64, seen.1 as f64);
+					Point { x: region.x + fx * region.w, y: region.y + fy * region.h }
+				};
+				let (p1, p2) = (to_page(a1), to_page(a2));
+				let c = &picked[*i];
+				let span_pt = point_distance_px(p1, p2, w_pt, h_pt);
+				let text_pt = c.w.max(c.h) * w_pt;
+				if span_pt < text_pt * 1.1 || span_pt < 12.0 {
+					continue; // the model gave the text ends, not the span
+				}
+				done[*i] = true;
+				resolved.push(Resolved { c: DimCandidate { text: c.text.clone(), parsed: c.parsed.clone(), cx: c.cx, cy: c.cy, w: c.w, h: c.h }, p1, p2, span_pt });
+				windows_used.push(region.w);
+			}
 		}
-		let cancel = ctx.cancel.clone();
-		let replies = parallel(&windows, concurrency(&p), &move || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)), |(i, _, img, seen)| ask(&p, &prompt_b(&picked[*i].text, *seen), &[img]));
-		for ((i, region, _, seen), r) in windows.iter().zip(replies) {
-			let Some(Ok(text)) = r else { continue };
-			let Some(obj) = first_object(&text) else { continue };
-			let (Some(a1), Some(a2)) = (obj.get("p1").and_then(|v| dialect.pair_to_point(v)), obj.get("p2").and_then(|v| dialect.pair_to_point(v))) else { continue };
-			let to_page = |(x, y): (f64, f64)| {
-				let (fx, fy) = dialect.point_to_fractions(x, y, seen.0 as f64, seen.1 as f64);
-				Point { x: region.x + fx * region.w, y: region.y + fy * region.h }
-			};
-			let (mut p1, mut p2) = (to_page(a1), to_page(a2));
+		// Stage C: re-read each endpoint on a close-up, then snap to the line work.
+		refined = refine_endpoints(ctx, &p, dialect, page, &mut resolved, &windows_used)?;
+		for r in resolved.iter_mut() {
 			if let Some(idx) = snap.as_ref().filter(|i| !i.is_empty()) {
-				let (pts, _) = takeoff_core::snap::fit_points(idx, &[p1, p2], 5.0);
-				p1 = pts[0];
-				p2 = pts[1];
+				let (pts, _) = takeoff_core::snap::fit_points(idx, &[r.p1, r.p2], 5.0);
+				r.p1 = pts[0];
+				r.p2 = pts[1];
 			}
-			let c = &picked[*i];
-			let span_pt = point_distance_px(p1, p2, w_pt, h_pt);
-			let text_pt = c.w.max(c.h) * w_pt;
-			if span_pt < text_pt * 1.1 || span_pt < 12.0 {
-				continue; // the model gave the text ends, not the span
-			}
-			done[*i] = true;
-			resolved.push(Resolved { c: DimCandidate { text: c.text.clone(), parsed: c.parsed.clone(), cx: c.cx, cy: c.cy, w: c.w, h: c.h }, p1, p2, span_pt });
+			r.span_pt = point_distance_px(r.p1, r.p2, w_pt, h_pt);
 		}
+		// Dimensions measured from the line work vote too.
+		resolved.extend(measured);
 	}
 	ctx.sync_layers(None)?;
 	if resolved.is_empty() {
@@ -698,21 +997,19 @@ pub fn calibrate(ctx: &mut ToolCtx, a: CalibrateArgs) -> Result<ToolOutput, Stri
 	}
 	// Pick the dimension most others agree with (units per paper point).
 	let upp = |r: &Resolved| comparable(&r.c.parsed).map(|(fam, v)| (fam, v / r.span_pt));
-	let mut best = 0;
-	let mut best_votes = 0;
-	for (i, r) in resolved.iter().enumerate() {
-		let Some((fam, u)) = upp(r) else { continue };
-		let votes = resolved.iter().filter(|o| upp(o).is_some_and(|(f2, u2)| f2 == fam && ((u2 - u) / u).abs() <= 0.03)).count();
-		if votes > best_votes {
-			best = i;
-			best_votes = votes;
-		}
-	}
+	let (best, agree) = vote(&resolved, printed_scale).unwrap_or((0, 1));
 	let chosen = &resolved[best];
-	let check = resolved.iter().enumerate().find(|(i, o)| *i != best && upp(o).map(|x| x.0) == upp(chosen).map(|x| x.0)).map(|(_, o)| {
-		let (u1, u2) = (upp(chosen).unwrap().1, upp(o).unwrap().1);
-		(o.c.text.clone(), ((u2 - u1) / u1).abs() * 100.0)
-	});
+	// Cross-check: another dimension of the same unit family, one that agrees when any does.
+	let others: Vec<(String, f64)> = resolved
+		.iter()
+		.enumerate()
+		.filter(|(i, o)| *i != best && upp(o).map(|x| x.0) == upp(chosen).map(|x| x.0))
+		.map(|(_, o)| {
+			let (u1, u2) = (upp(chosen).unwrap().1, upp(o).unwrap().1);
+			(o.c.text.clone(), ((u2 - u1) / u1).abs() * 100.0)
+		})
+		.collect();
+	let check = others.iter().find(|o| o.1 <= 3.0).or(others.first()).cloned();
 	let scale = PageScale { page, p1: chosen.p1, p2: chosen.p2, distance: chosen.c.parsed.value, unit: chosen.c.parsed.unit.clone() };
 	ctx.doc.lock().edit("AI: calibrate", |d| {
 		d.page_scales.retain(|s| s.page != page);
@@ -720,17 +1017,25 @@ pub fn calibrate(ctx: &mut ToolCtx, a: CalibrateArgs) -> Result<ToolOutput, Stri
 	});
 	ctx.emit(AgentEvent::DocChanged);
 	let mut text = format!(
-		"Calibrated page {page} from \"{}\" = {} {} ({source}; {} candidate(s), {} resolved).",
+		"Calibrated page {page} from \"{}\" = {} {} ({source}; {} dimension(s) measured, {agree} agree on this scale{}).",
 		chosen.c.text,
 		chosen.c.parsed.value,
 		chosen.c.parsed.unit,
-		picked.len(),
-		resolved.len()
+		resolved.len(),
+		if from_lines { String::new() } else { format!(", {refined} endpoint(s) refined on close-ups") }
 	);
 	match &check {
 		Some((t, e)) if *e <= 3.0 => text.push_str(&format!(" Cross-check against \"{t}\": {e:.1}% — agrees.")),
 		Some((t, e)) => text.push_str(&format!(" Cross-check against \"{t}\": {e:.1}% — DOES NOT AGREE; verify with check_scale before measuring.")),
 		None => text.push_str(" No second dimension to cross-check: verify with check_scale on another printed dimension."),
+	}
+	if let (Some(printed), Some(ratio)) = (printed_scale, implied_ratio(chosen)) {
+		let off = (ratio / printed - 1.0) * 100.0;
+		if off.abs() <= 3.0 {
+			text.push_str(&format!(" Matches the sheet's printed scale 1:{printed:.0} (measured 1:{ratio:.1})."));
+		} else {
+			text.push_str(&format!(" The sheet's main printed scale is 1:{printed:.0} but this measures 1:{ratio:.1} ({off:+.0}%): the dimension may belong to a detail at another scale, or be misread — verify with check_scale."));
+		}
 	}
 	if !chosen.c.parsed.unit_known {
 		text.push_str(&format!(" The dimension had no unit; assumed {} — correct it if wrong.", chosen.c.parsed.unit));
@@ -745,6 +1050,84 @@ pub fn calibrate(ctx: &mut ToolCtx, a: CalibrateArgs) -> Result<ToolOutput, Stri
 		out.images.push(img);
 	}
 	Ok(out)
+}
+
+/// Long edge of a stage-C close-up. Small enough that a vision reader with a
+/// low image-token cap (Strata's CPU reader: ~300 tokens ≈ 544 px) sees it whole.
+const REFINE_PX: u32 = 512;
+/// A close-up covers this share of the stage-B window's width (≈4× zoom).
+const REFINE_SHARE: f64 = 0.25;
+
+/// Stage C of calibrate: the stage-B answer comes from a whole window, often
+/// downscaled again by the model's vision tower, so each endpoint is read once
+/// more on a ~512 px close-up centred on it. A re-read replaces the first
+/// answer only when it is inside the close-up and near its centre; otherwise
+/// the first answer stands. Returns how many endpoints moved.
+fn refine_endpoints(ctx: &mut ToolCtx, p: &ProviderConfig, dialect: Dialect, page: u32, resolved: &mut [Resolved], windows: &[f64]) -> Result<usize, String> {
+	let (w_pt, h_pt) = ctx.doc.lock().page_size_pt(page);
+	struct Job {
+		ri: usize,
+		end: usize,
+		region: FracRect,
+		png: Vec<u8>,
+		seen: (u32, u32),
+		prompt: String,
+	}
+	let mut jobs: Vec<Job> = Vec::new();
+	for (ri, r) in resolved.iter().enumerate() {
+		let side = (windows.get(ri).copied().unwrap_or(0.1) * REFINE_SHARE).max(0.004);
+		let (fw, fh) = (side, (side * w_pt / h_pt).min(1.0));
+		for end in 0..2 {
+			let (pt, other) = if end == 0 { (r.p1, r.p2) } else { (r.p2, r.p1) };
+			let (dx, dy) = ((other.x - pt.x) * w_pt, (other.y - pt.y) * h_pt);
+			let toward = if dx.abs() >= dy.abs() { if dx > 0.0 { "right" } else { "left" } } else if dy > 0.0 { "bottom" } else { "top" };
+			let want = FracRect { x: pt.x - fw / 2.0, y: pt.y - fh / 2.0, w: fw, h: fh };
+			let Ok(rendered) = ctx.drawing.render(page, 1200.0, want, Some(REFINE_PX)) else { continue };
+			let mut img = rendered.image;
+			let seen = image_fit(&p.model, img.width(), img.height());
+			if seen != img.dimensions() {
+				img = image::imageops::resize(&img, seen.0, seen.1, image::imageops::FilterType::Triangle);
+			}
+			let scale = if dialect.is_grid() { "on the 0-1000 scale of THIS image".to_string() } else { format!("in absolute pixel coordinates of THIS {}x{}-pixel image (origin top-left, x right, y down)", seen.0, seen.1) };
+			let prompt = format!(
+				"This is a close-up of a construction drawing at ONE END of a linear dimension whose text reads approximately \"{text}\". The dimension line leaves this end toward the {toward} edge of the image. Find the exact point where the dimension line ends at this end: where its arrowhead tip or tick slash touches the extension line (the thin line crossing it). It is near the center of this image. Respond with ONLY JSON: {{\"p\": {pair}}} with coordinates {scale}. If that end point is not visible in this image, respond with null.",
+				text = r.c.text,
+				pair = dialect.pair_spec()
+			);
+			jobs.push(Job { ri, end, region: rendered.region, png: png(&img), seen, prompt });
+		}
+	}
+	if jobs.is_empty() {
+		return Ok(0);
+	}
+	ctx.emit(AgentEvent::Viewport { page, region: (jobs[0].region.x, jobs[0].region.y, jobs[0].region.w, jobs[0].region.h), label: "Pinning dimension ends".into(), drawing: None });
+	let cancel = ctx.cancel.clone();
+	let replies = parallel(&jobs, concurrency(p), &move || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)), |j| ask(p, &j.prompt, &[&j.png]));
+	let mut moved = 0;
+	for (j, reply) in jobs.iter().zip(replies) {
+		let Some(Ok(text)) = reply else { continue };
+		let Some(obj) = first_object(&text) else { continue };
+		let Some((x, y)) = obj.get("p").and_then(|v| dialect.pair_to_point(v)) else { continue };
+		if !dialect.point_in_bounds(x, y, j.seen.0 as f64, j.seen.1 as f64) {
+			continue;
+		}
+		let (fx, fy) = dialect.point_to_fractions(x, y, j.seen.0 as f64, j.seen.1 as f64);
+		let new = Point { x: j.region.x + fx * j.region.w, y: j.region.y + fy * j.region.h };
+		let r = &mut resolved[j.ri];
+		let old = if j.end == 0 { r.p1 } else { r.p2 };
+		// Near the centre the first answer put it at: a far jump is another feature.
+		let reach = 0.4 * (j.region.w * w_pt).max(j.region.h * h_pt);
+		if point_distance_px(old, new, w_pt, h_pt) > reach {
+			continue;
+		}
+		if j.end == 0 {
+			r.p1 = new;
+		} else {
+			r.p2 = new;
+		}
+		moved += 1;
+	}
+	Ok(moved)
 }
 
 fn first_object(raw: &str) -> Option<serde_json::Map<String, Value>> {
@@ -886,6 +1269,135 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn scale_callouts() {
+		assert_eq!(parse_scale_callout("1 : 50"), Some(50.0));
+		assert_eq!(parse_scale_callout("SCALE 1:100"), Some(100.0));
+		assert_eq!(parse_scale_callout("SCALE: 1/4\" = 1'-0\""), Some(48.0));
+		assert_eq!(parse_scale_callout("1\" = 20'"), Some(240.0));
+		assert_eq!(parse_scale_callout("Do Not Scale Drawings."), None);
+		assert_eq!(parse_scale_callout("11:30"), None);
+		assert_eq!(parse_scale_callout("A1:"), None);
+		assert_eq!(parse_scale_callout("1:1A"), None);
+	}
+
+	fn dim(s: &str) -> ParsedDimension {
+		parse_dimension_text(s).unwrap()
+	}
+
+	#[test]
+	fn elevations_are_not_dimensions() {
+		let b = (100.0, 100.0, 24.0, 8.0);
+		// Over 100 m: a level's height in mm.
+		assert!(looks_like_elevation(&dim("245475"), b, &[]));
+		assert!(looks_like_elevation(&dim("237.8 m"), b, &[]));
+		assert!(!looks_like_elevation(&dim("4750"), b, &[]));
+		// A level word right beside it.
+		for word in ["Level 2", "RL", "T.O.S.", "FFL", "EL."] {
+			let runs = vec![("4750".to_string(), b), (word.to_string(), (100.0, 88.0, 30.0, 8.0))];
+			assert!(looks_like_elevation(&dim("4750"), b, &runs), "{word}");
+		}
+		// Far away, or not a level word.
+		let runs = vec![("Level 2".to_string(), (400.0, 400.0, 30.0, 8.0)), ("Steel Plate".to_string(), (100.0, 88.0, 40.0, 8.0))];
+		assert!(!looks_like_elevation(&dim("4750"), b, &runs));
+	}
+
+	#[test]
+	fn vector_evidence_of_a_dimension_line() {
+		let text = (100.0, 90.0, 30.0, 8.0);
+		let line = ((50.0, 100.0), (180.0, 100.0));
+		let ext = [((50.0, 60.0), (50.0, 105.0)), ((180.0, 60.0), (180.0, 105.0))];
+		assert_eq!(dimension_evidence(text, &[line, ext[0], ext[1]]), 3);
+		assert_eq!(dimension_evidence(text, &[line]), 1);
+		// Broken around the text.
+		let broken = [((50.0, 100.0), (98.0, 100.0)), ((132.0, 100.0), (180.0, 100.0)), ext[0], ext[1]];
+		assert_eq!(dimension_evidence(text, &broken), 3);
+		// Tick slashes instead of extension lines.
+		let ticks = [line, ((46.0, 104.0), (54.0, 96.0)), ((176.0, 104.0), (184.0, 96.0))];
+		assert_eq!(dimension_evidence(text, &ticks), 3);
+		// Nothing, a line no longer than the text, or a line far from it.
+		assert_eq!(dimension_evidence(text, &[]), 0);
+		assert_eq!(dimension_evidence(text, &[((98.0, 100.0), (130.0, 100.0))]), 0);
+		assert_eq!(dimension_evidence(text, &[((50.0, 200.0), (180.0, 200.0))]), 0);
+		// Vertical dimension (text rotated).
+		let vt = (90.0, 100.0, 8.0, 30.0);
+		let vl = [((100.0, 50.0), (100.0, 180.0)), ((60.0, 50.0), (105.0, 50.0)), ((60.0, 180.0), (105.0, 180.0))];
+		assert_eq!(dimension_evidence(vt, &vl), 3);
+	}
+
+	#[test]
+	fn stage_a_ranking() {
+		// 1000 × 1000 pt page, so fractions × 1000 = points.
+		let c = |text: &str, x: f64, y: f64| DimCandidate { text: text.into(), parsed: dim(text), cx: x, cy: y, w: 0.03, h: 0.008 };
+		let rect = |cd: &DimCandidate| (cd.cx - cd.w / 2.0, cd.cy - cd.h / 2.0, cd.w, cd.h);
+		let cands = vec![c("9000", 0.2, 0.2), c("2400", 0.6, 0.2), c("245475", 0.2, 0.6), c("3000", 0.6, 0.6), c("1200", 0.85, 0.85)];
+		let mut runs: Vec<(String, (f64, f64, f64, f64))> = cands.iter().map(|x| (x.text.clone(), rect(x))).collect();
+		// Two details at 1:50 (top row and bottom left), one at 1:20 (bottom right).
+		runs.push(("1 : 50".into(), (0.4, 0.3, 0.03, 0.01)));
+		runs.push(("1 : 50".into(), (0.2, 0.7, 0.03, 0.01)));
+		runs.push(("1 : 20".into(), (0.7, 0.7, 0.03, 0.01)));
+		// A dimension line under "2400" only.
+		let segs = vec![((550.0, 206.0), (650.0, 206.0)), ((550.0, 180.0), (550.0, 210.0)), ((650.0, 180.0), (650.0, 210.0))];
+		let (picked, main) = pick_candidates(cands, &runs, &segs, 1000.0, 1000.0, 8);
+		let order: Vec<&str> = picked.iter().map(|p| p.text.as_str()).collect();
+		assert_eq!(main, Some(50.0));
+		// Elevation dropped; the main-scale details first, the one with a dimension line first of those.
+		assert_eq!(order, ["2400", "9000", "3000", "1200"]);
+		// At most `max`.
+		let (two, _) = pick_candidates(vec![c("9000", 0.2, 0.2), c("2400", 0.6, 0.2), c("3000", 0.6, 0.6)], &[], &[], 1000.0, 1000.0, 2);
+		assert_eq!(two.len(), 2);
+	}
+
+	#[test]
+	fn chained_dimensions_split_at_extension_lines() {
+		// One dimension line 0–300 pt cut by extension lines every 100 pt; the text over the middle bay.
+		let mut segs = vec![((0.0, 100.0), (300.0, 100.0))];
+		for x in [0.0, 100.0, 200.0, 300.0] {
+			segs.push(((x, 70.0), (x, 104.0)));
+		}
+		let (a, b, score) = dimension_line((135.0, 90.0, 30.0, 8.0), &segs).unwrap();
+		assert_eq!(score, 3);
+		assert_eq!((a, b), ((100.0, 100.0), (200.0, 100.0)));
+	}
+
+	fn resolved(text: &str, span_pt: f64) -> Resolved {
+		let c = DimCandidate { text: text.into(), parsed: dim(text), cx: 0.5, cy: 0.5, w: 0.01, h: 0.01 };
+		Resolved { c, p1: Point { x: 0.0, y: 0.0 }, p2: Point { x: 0.0, y: 0.0 }, span_pt }
+	}
+
+	/// Span in points that `mm` covers at 1:`ratio`.
+	fn span_at(mm: f64, ratio: f64) -> f64 {
+		mm / ratio / 25.4 * 72.0
+	}
+
+	#[test]
+	fn the_vote_finds_the_agreeing_scale() {
+		// Four dimensions at 1:50 (one 2% off), two misreads.
+		let rs = vec![
+			resolved("2500", span_at(2500.0, 50.0)),
+			resolved("4200", span_at(4200.0, 50.0)),
+			resolved("1300", span_at(1300.0, 51.0)),
+			resolved("3000", span_at(3000.0, 50.1)),
+			resolved("6250", span_at(6250.0, 270.0)),
+			resolved("900", span_at(900.0, 12.0)),
+		];
+		let (i, agree) = vote(&rs, None).unwrap();
+		assert_eq!(agree, 4);
+		// The longest span near the group's median, not the 2%-off one.
+		assert_eq!(rs[i].c.text, "4200");
+		assert!((implied_ratio(&rs[i]).unwrap() - 50.0).abs() < 0.01);
+		assert!(lines_settle_it(&rs, None));
+		assert!(lines_settle_it(&rs, Some(50.0)));
+		// Two dimensions that disagree settle nothing; the printed scale breaks a tie.
+		let split = vec![resolved("2500", span_at(2500.0, 50.0)), resolved("2500", span_at(2500.0, 100.0))];
+		assert!(!lines_settle_it(&split, None));
+		assert_eq!(vote(&split, Some(100.0)).map(|v| implied_ratio(&split[v.0]).unwrap().round()), Some(100.0));
+		// Two that agree, nothing against: a small sheet.
+		let pair = vec![resolved("12'-0\"", 216.0), resolved("20'-0\"", 360.0)];
+		assert!(lines_settle_it(&pair, None));
+		assert!(!lines_settle_it(&[], None));
+	}
+
+	#[test]
 	fn dimension_texts() {
 		let p = |s: &str| parse_dimension_text(s).map(|d| (d.value, d.unit, d.unit_known));
 		assert_eq!(p("22'-6\""), Some((22.5, "ft".into(), true)));
@@ -898,6 +1410,9 @@ mod tests {
 		assert_eq!(p("6015"), Some((6015.0, "mm".into(), false)));
 		assert_eq!(p("24"), Some((24.0, "ft".into(), false)));
 		assert_eq!(p("SITE PLAN"), None);
+		// Two or three dimensions merged into one PDF text run.
+		assert_eq!(p("1500 1300"), None);
+		assert_eq!(p("979 164 865"), None);
 		assert_eq!(p("12’-0”"), Some((12.0, "ft".into(), true)));
 		// A multibyte character right before the number (page text is anything).
 		assert_eq!(p("Ø12'-0\""), Some((12.0, "ft".into(), true)));

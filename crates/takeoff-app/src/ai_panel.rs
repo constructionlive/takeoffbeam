@@ -28,22 +28,45 @@ use crate::widgets;
 
 mod chat;
 mod models;
+mod steps;
 pub use chat::*;
 use models::*;
+use steps::Place;
 
 struct Step {
 	call_id: String,
 	name: String,
+	args: serde_json::Value,
 	summary: String,
 	ok: Option<bool>,
 	thumb: Option<TextureHandle>,
+	started: Instant,
+	took: Option<Duration>,
+	/// Where it looked (from its viewport events), for the thumbnail's jump.
+	place: Option<Place>,
+	/// Stop was pressed while it ran.
+	stopped: bool,
+}
+
+/// What the chat remembers about a finished step beyond the saved transcript.
+#[derive(Clone, Default)]
+struct StepMeta {
+	took: Option<Duration>,
+	place: Option<Place>,
+}
+
+/// A piece of the running turn, in the order it happened.
+#[allow(clippy::large_enum_variant)]
+enum LiveItem {
+	Text(String),
+	Step(Step),
 }
 
 #[derive(Default)]
 struct Live {
-	text: String,
+	/// Text and tool steps interleaved as they streamed in.
+	items: Vec<LiveItem>,
 	reasoning: String,
-	steps: Vec<Step>,
 	error: Option<String>,
 	started: Option<Instant>,
 	/// Transcript entries that existed when the turn began (the rest is drawn live).
@@ -52,6 +75,11 @@ struct Live {
 	asked: String,
 	asked_attachments: Vec<ViewAttachment>,
 	asked_images: Vec<UserImage>,
+	/// Stop was pressed: the turn is winding down (in well under a second);
+	/// the chat already shows it stopped and Send is back.
+	stopping: bool,
+	/// The last turn ended with Stop (a short note under it).
+	stopped: bool,
 }
 
 /// What we know about one subscription CLI (filled in by background threads).
@@ -156,6 +184,10 @@ pub struct AiPanel {
 	last_text_paste: Option<Instant>,
 	/// Where the AI just looked, for the app to follow: (drawing, page, region).
 	pub follow_request: Option<(PathBuf, u32, (f64, f64, f64, f64))>,
+	/// A step's thumbnail was clicked: show that place (in any open drawing).
+	pub show_request: Option<(PathBuf, u32, (f64, f64, f64, f64))>,
+	/// Durations and places of this session's steps, by call id.
+	step_meta: HashMap<String, StepMeta>,
 	/// Last automatic subscription re-check (while waiting on Install / Sign in).
 	last_channel_poll: Option<Instant>,
 	/// The composer's height last frame (it grows as you type); the chat gets the rest.
@@ -194,6 +226,25 @@ pub struct AiPanel {
 	channels: HashMap<Channel, Arc<Mutex<ChannelInfo>>>,
 }
 
+impl Live {
+	fn steps(&self) -> impl Iterator<Item = &Step> {
+		self.items.iter().filter_map(|it| if let LiveItem::Step(s) = it { Some(s) } else { None })
+	}
+	fn steps_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Step> {
+		self.items.iter_mut().filter_map(|it| if let LiveItem::Step(s) = it { Some(s) } else { None })
+	}
+	/// Streamed text joins the text segment it continues; after a step it starts a new one.
+	fn push_text(&mut self, t: &str) {
+		match self.items.last_mut() {
+			Some(LiveItem::Text(s)) => s.push_str(t),
+			_ => self.items.push(LiveItem::Text(t.to_string())),
+		}
+	}
+	fn has_text(&self) -> bool {
+		self.items.iter().any(|it| matches!(it, LiveItem::Text(t) if !t.trim().is_empty()))
+	}
+}
+
 impl AiPanel {
 	pub fn new() -> Self {
 		let cloud = takeoff_cloud::token::load();
@@ -207,6 +258,8 @@ impl AiPanel {
 			v_pressed_seen: false,
 			last_text_paste: None,
 			follow_request: None,
+			show_request: None,
+			step_meta: HashMap::new(),
 			last_channel_poll: None,
 			composer_h: 118.0,
 			sessions: HashMap::new(),
@@ -255,7 +308,9 @@ impl AiPanel {
 		if self.cloud_fetch.is_some() {
 			return;
 		}
-		let Some((token, _)) = self.cloud.clone() else { return };
+		let Some((token, _)) = self.cloud.clone() else {
+			return;
+		};
 		let slot: Arc<Mutex<Option<CloudFetch>>> = Arc::default();
 		let out = slot.clone();
 		let spawned = std::thread::Builder::new().name("cloud-models".into()).spawn(move || {
@@ -282,7 +337,9 @@ impl AiPanel {
 
 	/// Take a finished background read.
 	fn poll_cloud_fetch(&mut self, ctx: &egui::Context) {
-		let Some(slot) = &self.cloud_fetch else { return };
+		let Some(slot) = &self.cloud_fetch else {
+			return;
+		};
 		let Some(done) = slot.lock().take() else {
 			ctx.request_repaint_after(Duration::from_millis(200));
 			return;
@@ -335,6 +392,7 @@ impl AiPanel {
 
 	/// Put the open chat in history (if it has anything) and start an empty one.
 	fn new_conversation(&mut self, path: &PathBuf) {
+		self.settle_stopped();
 		let session = self.session(path);
 		let old = std::mem::take(&mut *session.lock());
 		archive_chat(path, &old);
@@ -347,14 +405,54 @@ impl AiPanel {
 		self.session(path)
 	}
 
+	/// Pretend a turn is running on `path` (tests): its events go to the sender.
+	#[doc(hidden)]
+	pub fn debug_turn(&mut self, path: &Path, asked: &str) -> crossbeam_channel::Sender<AgentEvent> {
+		let (tx, handle) = TurnHandle::debug();
+		let transcript_len = self.session(path).lock().transcript().len();
+		self.turn = Some(handle);
+		self.turn_doc = Some(path.to_path_buf());
+		self.live = Live { started: Some(Instant::now()), transcript_len, asked: asked.into(), ..Default::default() };
+		tx
+	}
+
 	#[doc(hidden)]
 	pub fn debug_open(&mut self, tab: usize) {
 		self.models_open = true;
 		self.models_tab = tab;
 	}
 
+	/// A turn is running (one being stopped no longer counts) or waiting to start.
 	pub fn busy(&self) -> bool {
-		self.turn.is_some() || self.queued.is_some()
+		(self.turn.is_some() && !self.live.stopping) || self.queued.is_some()
+	}
+
+	/// Wait for a stopped turn's last words (it ends within a few hundred ms),
+	/// so a new message never overlaps it.
+	fn settle_stopped(&mut self) {
+		let Some(turn) = self.turn.as_ref().filter(|_| self.live.stopping) else {
+			return;
+		};
+		let until = Instant::now() + Duration::from_secs(3);
+		loop {
+			match turn.events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+				Ok(AgentEvent::Done { .. }) | Err(_) => break,
+				Ok(_) => {}
+			}
+		}
+		self.end_turn();
+	}
+
+	/// The turn is over: save the chat; the transcript shows it from now on.
+	fn end_turn(&mut self) {
+		self.turn = None;
+		self.mapping = None;
+		if let Some(p) = self.turn_doc.take() {
+			self.save_session(&p);
+		}
+		let error = self.live.error.take();
+		let stopped = self.live.stopping;
+		self.live = Live { error: error.filter(|_| !stopped), stopped, ..Default::default() };
 	}
 
 	// ── Model selection ─────────────────────────────────────────────────
@@ -585,6 +683,7 @@ impl AiPanel {
 	// ── Sending ─────────────────────────────────────────────────────────
 
 	pub fn send(&mut self, text: String, doc: &OpenDoc, settings: &Settings) {
+		self.settle_stopped();
 		if text.trim().is_empty() || self.turn.is_some() {
 			return;
 		}
@@ -737,29 +836,48 @@ impl AiPanel {
 				}
 			};
 			match ev {
-				AgentEvent::TextDelta(t) => self.live.text.push_str(&t),
+				// After Stop nothing new shows; the step results still come in.
+				AgentEvent::TextDelta(_) | AgentEvent::ToolStarted { .. } if self.live.stopping => {}
+				AgentEvent::TextDelta(t) => self.live.push_text(&t),
 				AgentEvent::ReasoningDelta(t) => self.live.reasoning.push_str(&t),
-				AgentEvent::ToolStarted { call_id, name, args: _ } => {
+				AgentEvent::ToolStarted { call_id, name, args } => {
 					// One paragraph break between bursts of text, however many steps run in between.
-					if !self.live.text.trim().is_empty() && !self.live.text.ends_with("\n\n") {
-						self.live.text.push_str("\n\n");
-					}
-					self.live.steps.push(Step { call_id, name, summary: String::new(), ok: None, thumb: None });
+					self.live.items.push(LiveItem::Step(Step { call_id, name, args, summary: String::new(), ok: None, thumb: None, started: Instant::now(), took: None, place: None, stopped: false }));
 				}
 				AgentEvent::ToolFinished { call_id, name, ok, summary, image } => {
 					let thumb = image.map(|img| {
 						let small = image::imageops::thumbnail(&img, (img.width() as f32 * 240.0 / img.width().max(img.height()) as f32) as u32, (img.height() as f32 * 240.0 / img.width().max(img.height()) as f32) as u32);
 						ctx.load_texture(format!("step-{call_id}"), egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()), egui::TextureOptions::LINEAR)
 					});
-					if let Some(s) = self.live.steps.iter_mut().find(|s| s.call_id == call_id) {
+					let known = self.live.steps_mut().find(|s| s.call_id == call_id).map(|s| {
 						s.ok = Some(ok);
-						s.summary = summary;
-						s.thumb = thumb;
+						s.summary = summary.clone();
+						s.thumb = thumb.clone();
+						s.took = Some(*s.took.get_or_insert(s.started.elapsed()));
+						StepMeta { took: s.took, place: s.place.clone() }
+					});
+					if let Some(meta) = known {
+						self.step_meta.insert(call_id, meta);
 					} else {
-						self.live.steps.push(Step { call_id, name, summary, ok: Some(ok), thumb });
+						self.live.items.push(LiveItem::Step(Step {
+							call_id,
+							name,
+							args: serde_json::Value::Null,
+							summary,
+							ok: Some(ok),
+							thumb,
+							started: Instant::now(),
+							took: None,
+							place: None,
+							stopped: false,
+						}));
 					}
 				}
 				AgentEvent::Viewport { page, region, label, drawing } => {
+					// The running step looked here (the first place it shows is the one it is about).
+					if let Some(s) = self.live.steps_mut().rev().find(|s| s.ok.is_none()) {
+						s.place.get_or_insert(Place { drawing: drawing.clone(), page, region });
+					}
 					let here = doc.as_deref().map(|d| d.path.clone());
 					let target = drawing.clone().or_else(|| self.turn_doc.clone());
 					if settings.follow_agent {
@@ -783,22 +901,23 @@ impl AiPanel {
 			}
 		}
 		if finished || disconnected {
-			self.turn = None;
-			self.mapping = None;
-			if let Some(p) = self.turn_doc.take() {
-				self.save_session(&p);
-			}
-			let keep_error = self.live.error.take();
-			self.live = Live { error: keep_error, ..Default::default() };
+			self.end_turn();
 			canvas.ghost = None;
 		} else {
 			ctx.request_repaint_after(Duration::from_millis(80));
 		}
 	}
 
+	/// Stop now: the agent drops its model calls and tools within ~50 ms;
+	/// the chat shows the running steps stopped at once.
 	pub fn stop(&mut self) {
 		if let Some(t) = &self.turn {
 			t.cancel();
+			self.live.stopping = true;
+			for s in self.live.steps_mut().filter(|s| s.ok.is_none()) {
+				s.stopped = true;
+				s.took = Some(s.started.elapsed());
+			}
 		}
 		self.queued = None;
 	}
@@ -844,9 +963,13 @@ impl AiPanel {
 
 	/// Add the picture on the clipboard, if there is one.
 	fn paste_image(&mut self) {
-		let Ok(mut cb) = arboard::Clipboard::new() else { return };
+		let Ok(mut cb) = arboard::Clipboard::new() else {
+			return;
+		};
 		let Ok(data) = cb.get_image() else { return };
-		let Some(rgba) = image::RgbaImage::from_raw(data.width as u32, data.height as u32, data.bytes.into_owned()) else { return };
+		let Some(rgba) = image::RgbaImage::from_raw(data.width as u32, data.height as u32, data.bytes.into_owned()) else {
+			return;
+		};
 		self.attach_image(image::DynamicImage::ImageRgba8(rgba), "Pasted image");
 	}
 

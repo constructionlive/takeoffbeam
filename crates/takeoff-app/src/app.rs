@@ -264,7 +264,9 @@ impl TakeoffApp {
 	/// (the AI panel opens on it); or the window's way out of a blocked import.
 	fn pricebook_action(&mut self, ctx: &egui::Context) {
 		use crate::pricebook_view::PriceBookAction;
-		let Some(action) = self.pricebook_window.take_action() else { return };
+		let Some(action) = self.pricebook_window.take_action() else {
+			return;
+		};
 		match action {
 			PriceBookAction::Import(files) => {
 				let r = self.import_prices(&files);
@@ -279,7 +281,9 @@ impl TakeoffApp {
 
 	/// Once the import's turn is over, say what it did to the price book.
 	fn pricebook_import_done(&mut self) {
-		let Some(before) = self.pricebook_import else { return };
+		let Some(before) = self.pricebook_import else {
+			return;
+		};
 		if self.ai.busy() {
 			return;
 		}
@@ -302,7 +306,9 @@ impl TakeoffApp {
 			return Ok(());
 		}
 		// The chat lives in a drawing, and needs one loaded.
-		let Some(doc) = self.docs.get(self.active).filter(|d| d.loaded) else { return Err(ImportBlocked::NoDrawing) };
+		let Some(doc) = self.docs.get(self.active).filter(|d| d.loaded) else {
+			return Err(ImportBlocked::NoDrawing);
+		};
 		let r = self.ai.send_seeded(import_message(&files), &files, doc, &mut self.settings);
 		match r {
 			Ok(()) => {
@@ -415,6 +421,16 @@ impl TakeoffApp {
 	#[doc(hidden)]
 	pub fn debug_attach_files(&mut self, paths: &[PathBuf]) {
 		self.ai.attach_files(paths);
+	}
+
+	#[doc(hidden)]
+	pub fn debug_ai_busy(&self) -> bool {
+		self.ai.busy()
+	}
+
+	#[doc(hidden)]
+	pub fn debug_ai_turn(&mut self, path: &std::path::Path, asked: &str) -> crossbeam_channel::Sender<takeoff_agent::AgentEvent> {
+		self.ai.debug_turn(path, asked)
 	}
 
 	#[doc(hidden)]

@@ -4,120 +4,214 @@
 use super::*;
 
 impl TakeoffApp {
-	pub(super) fn top_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
-		let ctx = ui.ctx().clone();
-		let inset = ctx.input(|i| fullscreen_top_inset(i.viewport()));
-		egui::Panel::top("menu").frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 4)).stroke(Stroke::new(1.0, p.border))).show(ui, |ui| {
-			if inset > 0.0 {
-				ui.add_space(inset);
-			}
-			ui.horizontal(|ui| {
-				// Brand mark.
-				let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-				ui.painter().rect_filled(r, 4.0, p.accent_fill);
-				ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, i::RULER, theme::icon_font(12.0), p.on_accent);
-				ui.label(RichText::new("Takeoff Desk").font(theme::semibold(13.5)));
-				ui.add_space(8.0);
-				self.menus(ui, p);
-				ui.add_space(8.0);
-				// Document tabs: a strip that gets only the width left between the menus and the
-				// right-hand buttons, and scrolls sideways (wheel or trackpad) when tabs don't fit.
-				let feedback = RichText::new(format!("{}  Feedback", i::MESSAGE_SQUARE_TEXT)).size(12.5).color(p.text2);
-				let update = RichText::new(format!("{}  Update", i::DOWNLOAD)).size(12.5).color(p.accent);
-				let show_update = self.updater.available(&self.settings.skipped_update).is_some() && self.updater.dismissed;
-				let plus = RichText::new(i::PLUS).font(theme::icon_font(14.0)).color(p.text2);
-				// Room for the + and the right-hand buttons: their measured width from the last
-				// frame (an estimate on the first).
-				let right_id = egui::Id::new("top_bar_right_w");
-				let gap = ui.spacing().item_spacing.x;
-				let estimate = || {
-					let pad = ui.spacing().button_padding.x * 2.0 + gap;
-					text_width(ui, plus.clone()) + text_width(ui, feedback.clone()) + pad * 2.0 + if show_update { text_width(ui, update.clone()) + pad } else { 0.0 }
-				};
-				let reserve = ctx.data(|m| m.get_temp::<(bool, f32)>(right_id)).filter(|(u, _)| *u == show_update).map(|(_, w)| w).unwrap_or_else(estimate) + gap;
-				let strip_w = (ui.available_width() - reserve).max(80.0);
-				// A narrow strip gets shorter labels so at least the active tab (and its ×) fits whole.
-				let chars = (((strip_w - 64.0) / 7.0) as usize).clamp(12, TAB_LABEL_CHARS);
-				let labels = tab_labels(&self.docs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), chars);
-				// Bring the active tab into view when it changes (a click, a newly opened drawing).
-				let seen_id = egui::Id::new("doc_tabs_seen");
-				let key = (self.active, self.docs.len());
-				let reveal = ctx.data(|m| m.get_temp::<(usize, usize)>(seen_id)) != Some(key);
-				let mut close = None;
-				let mut activate = None;
-				ui.scope(|ui| {
-					ui.style_mut().always_scroll_the_only_direction = true;
-					egui::ScrollArea::horizontal()
-						.id_salt("doc_tabs")
-						.max_width(strip_w)
-						.auto_shrink([true, true])
-						.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-						.show(ui, |ui| {
-							ui.horizontal(|ui| {
-								for (idx, d) in self.docs.iter().enumerate() {
-									let active = idx == self.active;
-									let frame = egui::Frame::new()
-										.fill(if active { p.app_bg } else { Color32::TRANSPARENT })
-										.stroke(if active { Stroke::new(1.0, p.border) } else { Stroke::NONE })
-										.corner_radius(4)
-										.inner_margin(egui::Margin::symmetric(7, 3));
-									let tab = frame.show(ui, |ui| {
-										ui.horizontal(|ui| {
-											ui.spacing_mut().item_spacing.x = 5.0;
-											ui.label(RichText::new(i::FILE_TEXT).font(theme::icon_font(12.0)).color(if active { p.accent } else { p.muted }));
-											let r = ui.add(egui::Label::new(RichText::new(&labels[idx]).size(12.5).color(if active { p.text } else { p.text2 })).selectable(false).sense(egui::Sense::click()));
-											if r.clicked() {
-												activate = Some(idx);
-											}
-											r.on_hover_text(format!("{}\n{}", d.name, d.path.display()));
-											if d.is_dirty() {
-												ui.label(RichText::new("●").size(9.0).color(p.accent));
-											}
-											if ui.add(egui::Button::new(RichText::new(i::X).font(theme::icon_font(11.0)).color(p.muted)).frame(false)).on_hover_text(format!("Close {}", d.name)).clicked() {
-												close = Some(idx);
-											}
-										});
-									});
-									if active && reveal {
-										tab.response.scroll_to_me(None);
-									}
-								}
-							});
-						});
-				});
-				if reveal {
-					ctx.data_mut(|m| m.insert_temp(seen_id, key));
-				}
-				if let Some(a) = activate {
-					self.active = a;
-				}
-				if let Some(c) = close {
-					self.active = c;
-					self.close_active();
-				}
-				let plus_r = ui.add(egui::Button::new(plus).frame(false)).on_hover_text("Open drawing (⌘O)");
-				if plus_r.clicked() {
-					self.open_dialog(&ctx);
-				}
-				let plus_w = plus_r.rect.width();
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					if ui.add(egui::Button::new(feedback).frame(false)).on_hover_text("Email the Takeoff Desk team (rahul@construction.live)").clicked() {
-						self.send_feedback();
-					}
-					if show_update {
-						if ui.add(egui::Button::new(update).frame(false)).on_hover_text("A new version is available").clicked() {
-							self.updater.dismissed = false;
-						}
-					}
-					let w = plus_w + gap + ui.min_rect().width();
-					ctx.data_mut(|m| m.insert_temp(right_id, (show_update, w)));
-				});
-			});
-		});
-		if self.docs.is_empty() {
-			return;
-		}
-		egui::Panel::top("tools").frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 4)).stroke(Stroke::new(1.0, p.border))).show(ui, |ui| {
+    pub(super) fn top_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let inset = ctx.input(|i| fullscreen_top_inset(i.viewport()));
+        egui::Panel::top("menu")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .stroke(Stroke::new(1.0, p.border)),
+            )
+            .show(ui, |ui| {
+                if inset > 0.0 {
+                    ui.add_space(inset);
+                }
+                ui.horizontal(|ui| {
+                    // Brand mark.
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                    crate::brand::paint(ui, r);
+                    ui.label(RichText::new("Takeoff Desk").font(theme::semibold(13.5)));
+                    ui.add_space(8.0);
+                    self.menus(ui, p);
+                    ui.add_space(8.0);
+                    // Document tabs: a strip that gets only the width left between the menus and the
+                    // right-hand buttons, and scrolls sideways (wheel or trackpad) when tabs don't fit.
+                    let feedback = RichText::new(format!("{}  Feedback", i::MESSAGE_SQUARE_TEXT))
+                        .size(12.5)
+                        .color(p.text2);
+                    let update = RichText::new(format!("{}  Update", i::DOWNLOAD))
+                        .size(12.5)
+                        .color(p.accent);
+                    let show_update = self
+                        .updater
+                        .available(&self.settings.skipped_update)
+                        .is_some()
+                        && self.updater.dismissed;
+                    let plus = RichText::new(i::PLUS)
+                        .font(theme::icon_font(14.0))
+                        .color(p.text2);
+                    // Room for the + and the right-hand buttons: their measured width from the last
+                    // frame (an estimate on the first).
+                    let right_id = egui::Id::new("top_bar_right_w");
+                    let gap = ui.spacing().item_spacing.x;
+                    let estimate = || {
+                        let pad = ui.spacing().button_padding.x * 2.0 + gap;
+                        text_width(ui, plus.clone())
+                            + text_width(ui, feedback.clone())
+                            + pad * 2.0
+                            + if show_update {
+                                text_width(ui, update.clone()) + pad
+                            } else {
+                                0.0
+                            }
+                    };
+                    let reserve = ctx
+                        .data(|m| m.get_temp::<(bool, f32)>(right_id))
+                        .filter(|(u, _)| *u == show_update)
+                        .map(|(_, w)| w)
+                        .unwrap_or_else(estimate)
+                        + gap;
+                    let strip_w = (ui.available_width() - reserve).max(80.0);
+                    // A narrow strip gets shorter labels so at least the active tab (and its ×) fits whole.
+                    let chars = (((strip_w - 64.0) / 7.0) as usize).clamp(12, TAB_LABEL_CHARS);
+                    let labels = tab_labels(
+                        &self
+                            .docs
+                            .iter()
+                            .map(|d| d.name.as_str())
+                            .collect::<Vec<_>>(),
+                        chars,
+                    );
+                    // Bring the active tab into view when it changes (a click, a newly opened drawing).
+                    let seen_id = egui::Id::new("doc_tabs_seen");
+                    let key = (self.active, self.docs.len());
+                    let reveal = ctx.data(|m| m.get_temp::<(usize, usize)>(seen_id)) != Some(key);
+                    let mut close = None;
+                    let mut activate = None;
+                    ui.scope(|ui| {
+                        ui.style_mut().always_scroll_the_only_direction = true;
+                        egui::ScrollArea::horizontal()
+                            .id_salt("doc_tabs")
+                            .max_width(strip_w)
+                            .auto_shrink([true, true])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for (idx, d) in self.docs.iter().enumerate() {
+                                        let active = idx == self.active;
+                                        let frame = egui::Frame::new()
+                                            .fill(if active {
+                                                p.app_bg
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .stroke(if active {
+                                                Stroke::new(1.0, p.border)
+                                            } else {
+                                                Stroke::NONE
+                                            })
+                                            .corner_radius(4)
+                                            .inner_margin(egui::Margin::symmetric(7, 3));
+                                        let tab = frame.show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                ui.label(
+                                                    RichText::new(i::FILE_TEXT)
+                                                        .font(theme::icon_font(12.0))
+                                                        .color(if active {
+                                                            p.accent
+                                                        } else {
+                                                            p.muted
+                                                        }),
+                                                );
+                                                let r = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&labels[idx])
+                                                            .size(12.5)
+                                                            .color(if active {
+                                                                p.text
+                                                            } else {
+                                                                p.text2
+                                                            }),
+                                                    )
+                                                    .selectable(false)
+                                                    .sense(egui::Sense::click()),
+                                                );
+                                                if r.clicked() {
+                                                    activate = Some(idx);
+                                                }
+                                                r.on_hover_text(format!(
+                                                    "{}\n{}",
+                                                    d.name,
+                                                    d.path.display()
+                                                ));
+                                                if d.is_dirty() {
+                                                    ui.label(
+                                                        RichText::new("●")
+                                                            .size(9.0)
+                                                            .color(p.accent),
+                                                    );
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(i::X)
+                                                                .font(theme::icon_font(11.0))
+                                                                .color(p.muted),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_text(format!("Close {}", d.name))
+                                                    .clicked()
+                                                {
+                                                    close = Some(idx);
+                                                }
+                                            });
+                                        });
+                                        if active && reveal {
+                                            tab.response.scroll_to_me(None);
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                    if reveal {
+                        ctx.data_mut(|m| m.insert_temp(seen_id, key));
+                    }
+                    if let Some(a) = activate {
+                        self.active = a;
+                    }
+                    if let Some(c) = close {
+                        self.active = c;
+                        self.close_active();
+                    }
+                    let plus_r = ui
+                        .add(egui::Button::new(plus).frame(false))
+                        .on_hover_text("Open drawing (⌘O)");
+                    if plus_r.clicked() {
+                        self.open_dialog(&ctx);
+                    }
+                    let plus_w = plus_r.rect.width();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(feedback).frame(false))
+                            .on_hover_text("Email the Takeoff Desk team (rahul@construction.live)")
+                            .clicked()
+                        {
+                            self.send_feedback();
+                        }
+                        if show_update {
+                            if ui
+                                .add(egui::Button::new(update).frame(false))
+                                .on_hover_text("A new version is available")
+                                .clicked()
+                            {
+                                self.updater.dismissed = false;
+                            }
+                        }
+                        let w = plus_w + gap + ui.min_rect().width();
+                        ctx.data_mut(|m| m.insert_temp(right_id, (show_update, w)));
+                    });
+                });
+            });
+        if self.docs.is_empty() {
+            return;
+        }
+        egui::Panel::top("tools").frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 4)).stroke(Stroke::new(1.0, p.border))).show(ui, |ui| {
 			ui.horizontal(|ui| {
 				ui.spacing_mut().item_spacing.x = 2.0;
 				let undo = self.doc().and_then(|d| d.doc.lock().undo_label().map(str::to_string));
@@ -178,6 +272,7 @@ impl TakeoffApp {
 					let r = widgets::icon_button(ui, p, i::CHEVRON_RIGHT, "More tools", holds_current);
 					let mut picked = None;
 					egui::Popup::menu(&r).width(220.0).show(|ui| {
+						crate::theme::menu_rows(ui);
 						for it in hidden {
 							match it {
 								ToolItem::Sep => {}
@@ -223,11 +318,14 @@ impl TakeoffApp {
 					let ai_on = self.settings.right_panel && self.right.tab == 2;
 					let mode = self.docs.get(self.active).map(|d| d.view_mode);
 					let r = ui.add(egui::Button::new(RichText::new(format!("{}  AI", i::SPARKLES)).font(theme::semibold(12.5)).color(if ai_on { p.on_accent } else { p.accent })).fill(if ai_on { p.accent_fill } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, p.accent)).corner_radius(4));
-					if r.on_hover_text("Ask the drawing agent (⌘J)").clicked() {
-						self.toggle_ai();
+					// Busy shows in the chat itself; here only a small still dot on the button.
+					let busy = self.ai.busy();
+					if busy {
+						let c = r.rect.right_top() + egui::vec2(-3.0, 3.0);
+						ui.painter().circle(c, 3.0, if ai_on { p.on_accent } else { p.accent }, Stroke::new(1.5, if ai_on { p.accent_fill } else { p.panel }));
 					}
-					if self.ai.busy() {
-						ui.spinner();
+					if r.on_hover_text(if busy { "The AI is working: see the AI panel (⌘J)" } else { "Ask the drawing agent (⌘J)" }).clicked() {
+						self.toggle_ai();
 					}
 					ui.add_space(10.0);
 					if let Some(m) = mode {
@@ -310,16 +408,38 @@ impl TakeoffApp {
 		}
 	}
 
+	/// The top menu bar: flat text items (no button borders) that get a soft highlight on hover / while open.
 	pub(super) fn menus(&mut self, ui: &mut egui::Ui, p: &Palette) {
+		ui.scope(|ui| {
+			let s = ui.style_mut();
+			s.spacing.item_spacing.x = 2.0;
+			s.spacing.button_padding = egui::vec2(9.0, 4.0);
+			let w = &mut s.visuals.widgets;
+			w.inactive.bg_stroke = Stroke::NONE;
+			w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+			w.inactive.fg_stroke = Stroke::new(1.0, p.text2);
+			for st in [&mut w.hovered, &mut w.active, &mut w.open] {
+				st.bg_stroke = Stroke::NONE;
+				st.weak_bg_fill = p.hover;
+				st.bg_fill = p.hover;
+				st.fg_stroke = Stroke::new(1.0, p.text);
+			}
+			self.menu_items(ui, p);
+		});
+	}
+
+	fn menu_items(&mut self, ui: &mut egui::Ui, p: &Palette) {
 		let ctx = ui.ctx().clone();
 		let has_doc = !self.docs.is_empty();
 		ui.menu_button("File", |ui| {
+			crate::theme::menu_rows(ui);
 			ui.set_min_width(240.0);
 			if ui.button(format!("{}  Open…    ⌘O", i::FOLDER_OPEN)).clicked() {
 				ui.close();
 				self.open_dialog(&ctx);
 			}
 			ui.menu_button(format!("{}  Open recent", i::HISTORY), |ui| {
+				crate::theme::menu_rows(ui);
 				if self.settings.recent.is_empty() {
 					ui.label(RichText::new("Nothing yet").color(p.muted));
 				}
@@ -340,6 +460,7 @@ impl TakeoffApp {
 				ui.close();
 			}
 			ui.menu_button(format!("{}  Export", i::FILE_OUTPUT), |ui| {
+				crate::theme::menu_rows(ui);
 				ui.set_min_width(260.0);
 				if ui.add_enabled(has_doc, egui::Button::new(format!("{}  Marked-up PDF (flattened)…", i::FILE_TEXT))).clicked() {
 					ui.close();
@@ -381,6 +502,7 @@ impl TakeoffApp {
 			}
 		});
 		ui.menu_button("Edit", |ui| {
+			crate::theme::menu_rows(ui);
 			ui.set_min_width(220.0);
 			let enabled = has_doc;
 			if ui.add_enabled(enabled, egui::Button::new(format!("{}  Undo    ⌘Z", i::UNDO_2))).clicked() {
@@ -415,6 +537,7 @@ impl TakeoffApp {
 			}
 		});
 		ui.menu_button("Document", |ui| {
+			crate::theme::menu_rows(ui);
 			ui.set_min_width(240.0);
 			let page = self.docs.get(self.active).map(|d| d.page).unwrap_or(1);
 			let picked = |s: &Self| -> Vec<u32> {
@@ -468,6 +591,7 @@ impl TakeoffApp {
 			}
 		});
 		ui.menu_button("View", |ui| {
+			crate::theme::menu_rows(ui);
 			ui.set_min_width(220.0);
 			let mode = self.docs.get(self.active).map(|d| d.view_mode);
 			if ui.add_enabled(has_doc, egui::Button::new(format!("{}  Page view", i::FILE_TEXT)).selected(mode == Some(ViewMode::Page))).clicked() {
@@ -523,6 +647,7 @@ impl TakeoffApp {
 			}
 		});
 		ui.menu_button("Help", |ui| {
+			crate::theme::menu_rows(ui);
 			if ui.button(format!("{}  Send feedback…", i::MESSAGE_SQUARE_TEXT)).clicked() {
 				ui.close();
 				self.send_feedback();
@@ -694,69 +819,73 @@ impl TakeoffApp {
 
 	pub(super) fn start_screen(&mut self, ui: &mut egui::Ui, p: &Palette) {
 		let ctx = ui.ctx().clone();
-		ui.vertical_centered(|ui| {
-			ui.add_space((ui.available_height() * 0.16).max(30.0));
-			let (r, _) = ui.allocate_exact_size(Vec2::splat(56.0), egui::Sense::hover());
-			ui.painter().rect_filled(r, 10.0, p.accent_fill);
-			ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, i::RULER, theme::icon_font(30.0), p.on_accent);
-			ui.add_space(14.0);
-			ui.label(RichText::new("Takeoff Desk").font(theme::bold(28.0)).color(p.text));
-			ui.label(RichText::new("Quantity takeoff with an AI that can see your drawings.").size(14.0).color(p.text2));
-			ui.add_space(22.0);
-			ui.horizontal(|ui| {
-				let w = 420.0;
-				ui.add_space((ui.available_width() - w) / 2.0);
-				ui.vertical(|ui| {
-					ui.set_width(w);
-					if ui.add_sized([w, 40.0], egui::Button::new(RichText::new(format!("{}   Open a drawing…", i::FOLDER_OPEN)).font(theme::semibold(14.0)).color(p.on_accent)).fill(p.accent_fill).corner_radius(6)).clicked() {
-						self.open_dialog(&ctx);
-					}
-					ui.add_space(6.0);
-					ui.label(RichText::new("or drop PDFs anywhere in this window").size(12.0).color(p.muted));
-					ui.add_space(18.0);
-					if !self.settings.recent.is_empty() {
-						widgets::section_label(ui, p, "Recent");
-						for r in self.settings.recent.clone().into_iter().take(8) {
-							let exists = r.exists();
-							let name = r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-							let dir = r.parent().map(|d| d.display().to_string()).unwrap_or_default();
-							let resp = egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(4).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-								ui.set_width(w - 22.0);
-								ui.horizontal(|ui| {
-									ui.label(RichText::new(i::FILE_TEXT).font(theme::icon_font(16.0)).color(if exists { p.accent } else { p.muted }));
-									ui.vertical(|ui| {
-										ui.label(RichText::new(&name).font(theme::semibold(13.0)).color(if exists { p.text } else { p.muted }));
-										ui.add(egui::Label::new(RichText::new(&dir).size(11.0).color(p.muted)).truncate());
+		// Short windows: the recent list and feature notes overflow, so scroll.
+		let top = (ui.available_height() * 0.16).max(30.0);
+		egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+			ui.vertical_centered(|ui| {
+				ui.add_space(top);
+				let (r, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
+				crate::brand::paint(ui, r);
+				ui.add_space(14.0);
+				ui.label(RichText::new("Takeoff Desk").font(theme::bold(28.0)).color(p.text));
+				ui.label(RichText::new("Quantity takeoff with an AI that can see your drawings.").size(14.0).color(p.text2));
+				ui.add_space(22.0);
+				ui.horizontal(|ui| {
+					let w = 420.0;
+					ui.add_space((ui.available_width() - w) / 2.0);
+					ui.vertical(|ui| {
+						ui.set_width(w);
+						if ui.add_sized([w, 40.0], egui::Button::new(RichText::new(format!("{}   Open a drawing…", i::FOLDER_OPEN)).font(theme::semibold(14.0)).color(p.on_accent)).fill(p.accent_fill).corner_radius(6)).clicked() {
+							self.open_dialog(&ctx);
+						}
+						ui.add_space(6.0);
+						ui.label(RichText::new("or drop PDFs anywhere in this window").size(12.0).color(p.muted));
+						ui.add_space(18.0);
+						if !self.settings.recent.is_empty() {
+							widgets::section_label(ui, p, "Recent");
+							for r in self.settings.recent.clone().into_iter().take(8) {
+								let exists = r.exists();
+								let name = r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+								let dir = r.parent().map(|d| d.display().to_string()).unwrap_or_default();
+								let resp = egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(4).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+									ui.set_width(w - 22.0);
+									ui.horizontal(|ui| {
+										ui.label(RichText::new(i::FILE_TEXT).font(theme::icon_font(16.0)).color(if exists { p.accent } else { p.muted }));
+										ui.vertical(|ui| {
+											ui.label(RichText::new(&name).font(theme::semibold(13.0)).color(if exists { p.text } else { p.muted }));
+											ui.add(egui::Label::new(RichText::new(&dir).size(11.0).color(p.muted)).truncate());
+										});
 									});
 								});
-							});
-							let resp = resp.response.interact(egui::Sense::click());
-							if resp.hovered() {
-								ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+								let resp = resp.response.interact(egui::Sense::click());
+								if resp.hovered() {
+									ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+								}
+								if resp.clicked() && exists {
+									self.open(r, &ctx);
+								}
+								ui.add_space(4.0);
 							}
-							if resp.clicked() && exists {
-								self.open(r, &ctx);
-							}
-							ui.add_space(4.0);
 						}
-					}
-					ui.add_space(18.0);
-					widgets::section_label(ui, p, "What you can do");
-					for (icon, title, body) in [
-						(i::HASH, "Count, measure, mark up", "Counts, lengths, areas with cutouts, volumes, angles, clouds, callouts — snapped to the drawing's own lines."),
-						(i::SPARKLES, "Ask the drawing", "A local or cloud AI that sets scales, counts symbols, measures runs and reads title blocks — you review what it adds."),
-						(i::FILES, "Work the PDF", "Split, merge, extract, rotate, insert and reorder pages; export a flattened, marked-up PDF and CSV quantities."),
-					] {
-						ui.horizontal(|ui| {
-							ui.label(RichText::new(icon).font(theme::icon_font(16.0)).color(p.accent));
-							ui.vertical(|ui| {
-								ui.label(RichText::new(title).font(theme::semibold(13.0)));
-								ui.label(RichText::new(body).size(12.0).color(p.text2));
+						ui.add_space(18.0);
+						widgets::section_label(ui, p, "What you can do");
+						for (icon, title, body) in [
+							(i::HASH, "Count, measure, mark up", "Counts, lengths, areas with cutouts, volumes, angles, clouds, callouts — snapped to the drawing's own lines."),
+							(i::SPARKLES, "Ask the drawing", "A local or cloud AI that sets scales, counts symbols, measures runs and reads title blocks — you review what it adds."),
+							(i::FILES, "Work the PDF", "Split, merge, extract, rotate, insert and reorder pages; export a flattened, marked-up PDF and CSV quantities."),
+						] {
+							ui.horizontal(|ui| {
+								ui.label(RichText::new(icon).font(theme::icon_font(16.0)).color(p.accent));
+								ui.vertical(|ui| {
+									ui.label(RichText::new(title).font(theme::semibold(13.0)));
+									ui.label(RichText::new(body).size(12.0).color(p.text2));
+								});
 							});
-						});
-						ui.add_space(6.0);
-					}
+							ui.add_space(6.0);
+						}
+					});
 				});
+				ui.add_space(24.0);
 			});
 		});
 	}

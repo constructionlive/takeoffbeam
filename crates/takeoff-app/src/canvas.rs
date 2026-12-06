@@ -52,6 +52,8 @@ pub struct Canvas {
 	drag: Option<Drag>,
 	pub editing_text: Option<String>,
 	text_buffer: String,
+	/// Focus the editor on its first frame only, so a click elsewhere can end it.
+	text_focus: bool,
 	hover_snap: Option<Snap>,
 	pub clipboard: Clipboard,
 	pub ghost: Option<(u32, (f64, f64, f64, f64), String, Instant)>,
@@ -104,6 +106,7 @@ impl Default for Canvas {
 			drag: None,
 			editing_text: None,
 			text_buffer: String::new(),
+			text_focus: false,
 			hover_snap: None,
 			clipboard: Clipboard::default(),
 			ghost: None,
@@ -942,6 +945,7 @@ impl Canvas {
 	pub fn start_text_edit(&mut self, doc: &OpenDoc, id: &str) {
 		self.text_buffer = doc.doc.lock().data.annotations.iter().find(|a| a.id == id).and_then(|a| a.text.clone()).unwrap_or_default();
 		self.editing_text = Some(id.to_string());
+		self.text_focus = true;
 	}
 
 	fn commit_text(&mut self, doc: &OpenDoc) {
@@ -957,7 +961,9 @@ impl Canvas {
 	}
 
 	fn text_editor(&mut self, ui: &mut egui::Ui, doc: &mut OpenDoc) {
-		let Some(id) = self.editing_text.clone() else { return };
+		let Some(id) = self.editing_text.clone() else {
+			return;
+		};
 		let (rect, size) = {
 			let d = doc.doc.lock();
 			let Some(a) = d.data.annotations.iter().find(|a| a.id == id) else {
@@ -972,7 +978,10 @@ impl Canvas {
 			(Rect::from_two_pos(doc.to_screen(a.points[0]), doc.to_screen(a.points[1])), (a.style.font_size as f32 * doc.zoom).clamp(8.0, 48.0))
 		};
 		let mut done = false;
-		egui::Area::new(egui::Id::new("text-edit")).fixed_pos(rect.min).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+		let canvas = doc.canvas_rect;
+		// Middle, not Foreground, and clipped to the canvas: panels and menus stay on top.
+		egui::Area::new(egui::Id::new("text-edit")).fixed_pos(rect.min).order(egui::Order::Middle).show(ui.ctx(), |ui| {
+			ui.set_clip_rect(canvas);
 			ui.set_width(rect.width().max(80.0));
 			let te = egui::TextEdit::multiline(&mut self.text_buffer)
 				.font(egui::FontId::proportional(size))
@@ -980,8 +989,13 @@ impl Canvas {
 				.desired_rows(((rect.height() / (size * 1.3)) as usize).max(1))
 				.hint_text("Type a note…");
 			let r = ui.add(te);
-			r.request_focus();
-			if ui.input(|i| i.key_pressed(Key::Escape)) || (r.lost_focus() && !ui.input(|i| i.key_pressed(Key::Enter))) {
+			let first = std::mem::take(&mut self.text_focus);
+			if first {
+				r.request_focus();
+			}
+			let clicked_away = !first && ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|o| !r.rect.contains(o)));
+			let submit = ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.command);
+			if ui.input(|i| i.key_pressed(Key::Escape)) || submit || clicked_away || (r.lost_focus() && !ui.input(|i| i.key_pressed(Key::Enter))) {
 				done = true;
 			}
 		});

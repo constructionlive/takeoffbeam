@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="824" height="824" viewBox="100 100 824 824">
+  <!-- Takeoff Desk in-app brand mark (no margin or shadow) (simplified for small sizes).
+       "Dimension T": two orange dimension lines form the T; architectural ticks and extension
+       lines mark the crossbar, and a measuring node ends the stem.
+       Shape: macOS Big Sur template, 824x824 at (100,100), corner radius 185, smoothed corners. -->
+  <defs>
+    <path id="shape" d="M628.00,100 c103.61,0 155.41,0 194.99,20.16 a185,185 0 0 1 80.85,80.85 c20.16,39.57 20.16,91.38 20.16,194.99 L924,628.00 c0,103.61 0,155.41 -20.16,194.99 a185,185 0 0 1 -80.85,80.85 c-39.57,20.16 -91.38,20.16 -194.99,20.16 L396.00,924 c-103.61,0 -155.41,0 -194.99,-20.16 a185,185 0 0 1 -80.85,-80.85 c-20.16,-39.57 -20.16,-91.38 -20.16,-194.99 L100,396.00 c0,-103.61 0,-155.41 20.16,-194.99 a185,185 0 0 1 80.85,-80.85 c39.57,-20.16 91.38,-20.16 194.99,-20.16 Z"/>
+    <clipPath id="clip"><use xlink:href="#shape"/></clipPath>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1F2A3C"/><stop offset="1" stop-color="#0D131D"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.3" r="0.7">
+      <stop offset="0" stop-color="#2B3A54" stop-opacity="0.55"/><stop offset="1" stop-color="#2B3A54" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.14"/><stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="orange" gradientUnits="userSpaceOnUse" x1="0" y1="220" x2="0" y2="840">
+      <stop offset="0" stop-color="#FF7D45"/><stop offset="1" stop-color="#E2531A"/>
+    </linearGradient>
+  </defs>
+
+  <!-- ground -->
+  <use xlink:href="#shape" fill="url(#ground)"/>
+  <g clip-path="url(#clip)">
+    <rect width="1024" height="1024" fill="url(#glow)"/>
+  </g>
+
+  <!-- soft shadow under the T -->
+  <g fill="none" stroke="#04070C" transform="translate(0 14)">
+    <path d="M262 314H762M512 314V748" stroke-width="124" stroke-opacity="0.10"/>
+    <path d="M262 314H762M512 314V748" stroke-width="108" stroke-opacity="0.14"/>
+    <circle cx="512" cy="748" r="68" fill="#04070C" fill-opacity="0.24" stroke="none"/>
+  </g>
+  <!-- extension lines -->
+  <path d="M262 206V422M762 206V422" stroke="#DCE4F0" stroke-width="32" stroke-linecap="round"/>
+  <!-- the T: two dimension lines -->
+  <path d="M262 314H762M512 314V748" fill="none" stroke="url(#orange)" stroke-width="96"/>
+  <!-- measuring node at the foot of the stem -->
+  <circle cx="512" cy="748" r="60" fill="url(#orange)"/>
+  <circle cx="512" cy="748" r="43" fill="#FFFFFF"/>
+  <!-- architectural ticks -->
+  <path d="M221 355L303 273M721 355L803 273" stroke="#04070C" stroke-opacity="0.28" stroke-width="46" stroke-linecap="round" transform="translate(0 10)"/>
+  <path d="M221 355L303 273M721 355L803 273" stroke="#FFFFFF" stroke-width="38" stroke-linecap="round"/>
+
+  <!-- edge light -->
+  <use xlink:href="#shape" fill="none" stroke="url(#rim)" stroke-width="6" clip-path="url(#clip)"/>
+</svg>

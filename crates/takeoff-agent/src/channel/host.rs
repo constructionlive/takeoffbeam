@@ -174,6 +174,7 @@ impl Shared {
 				let r = mcp::output_result(&out);
 				(true, out.text, out.images, r)
 			}
+			Err(_) if link.cancel.load(Ordering::Relaxed) => (false, crate::STOPPED.to_string(), vec![], mcp::text_result(crate::STOPPED, true)),
 			Err(e) => (false, format!("Error: {e}"), vec![], mcp::text_result(e, true)),
 		};
 		let first_thumb = images.first().and_then(|i| thumb(&i.png));

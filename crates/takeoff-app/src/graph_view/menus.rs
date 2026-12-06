@@ -67,6 +67,7 @@ pub fn discipline_menu(ui: &mut Ui, p: &Palette, map: &DocMap, f: &mut MapFilter
 		let b = egui::Button::new(text).fill(fill).stroke(stroke).corner_radius(5).min_size(Vec2::new(w.max(60.0), 26.0)).right_text(RichText::new(i::CHEVRON_DOWN).font(theme::icon_font(11.0)).color(p.muted));
 		let r = ui.add(b).on_hover_text("Show the sheets of some disciplines only");
 		egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(w.max(260.0)).show(|ui| {
+			crate::theme::menu_rows(ui);
 			changed |= discipline_list(ui, p, &groups, &all, f);
 		});
 		if active && widgets::icon_button(ui, p, i::X, "Show every discipline", false).clicked() {
@@ -211,6 +212,7 @@ pub(super) fn kinds_menu(ui: &mut Ui, p: &Palette, f: &mut MapFilter) {
 		.right_text(RichText::new(i::CHEVRON_DOWN).font(theme::icon_font(11.0)).color(p.muted));
 	let r = ui.add(b).on_hover_text("Which kinds of area show as cards around their sheets");
 	egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(240.0).show(|ui| {
+		crate::theme::menu_rows(ui);
 		for (name, ks) in groups {
 			let all_on = ks.iter().all(|k| f.kinds.contains(k));
 			if row(ui, p, Some(kind_color(ks[0])), name, None, Some(all_on), 0.0).0 {
@@ -247,6 +249,7 @@ pub(super) fn top_bar(ui: &mut Ui, doc: &mut OpenDoc, st: &mut GraphState, map: 
 		ui.set_clip_rect(right.expand(4.0));
 		ui.spacing_mut().item_spacing.x = 8.0;
 		ui.menu_button(RichText::new(format!("{}  Map", i::WAYPOINTS)).size(12.5), |ui| {
+			crate::theme::menu_rows(ui);
 			ui.set_min_width(250.0);
 			if !wide {
 				ui.label(RichText::new(&counts).size(12.0).color(p.text2)).on_hover_text(&tip);
@@ -274,7 +277,7 @@ pub(super) fn top_bar(ui: &mut Ui, doc: &mut OpenDoc, st: &mut GraphState, map: 
 			if ui.small_button("Open chat").clicked() {
 				*action = Some(GraphAction::OpenChat);
 			}
-			ui.add(egui::Spinner::new().size(13.0));
+			crate::widgets::loading_dots(ui, 4.5);
 			ui.label(RichText::new("Mapping").size(12.0).color(p.text2));
 		}
 		if wide {

@@ -9,6 +9,14 @@ use crate::icons as i;
 use crate::theme::{self, Palette};
 use crate::widgets;
 
+mod page_tools;
+pub use page_tools::PageTool;
+
+/// Left inset of the filter, hint and group headers, so their text lines up
+/// with the glyphs of the tool row above.
+const INSET: f32 = 6.0;
+const HEAD_H: f32 = 30.0;
+
 #[derive(Default)]
 pub struct LeftPanel {
 	pub tab: usize,
@@ -18,8 +26,12 @@ pub struct LeftPanel {
 	layer_filter: String,
 	/// Pages ticked for page tools.
 	pub picked: HashSet<u32>,
-	/// Discipline groups folded shut in the Pages list.
-	folded: HashSet<String>,
+	/// The discipline headers listed last frame, top to bottom.
+	head_keys: Vec<String>,
+	/// The header pinned at the top of the list last frame, if scrolled into a group.
+	top_head: Option<String>,
+	/// Scroll this header to the top next frame (after folding from the pinned header).
+	anchor: Option<String>,
 	/// A set is open: a Set tab (index 4) the app fills in.
 	pub set_tab: bool,
 }
@@ -39,6 +51,62 @@ pub enum PageAction {
 	SlipSheet,
 	/// Compare a page with the revision it replaced.
 	CompareRevision { page: u32 },
+}
+
+/// What a click on a discipline header asks for.
+enum Fold {
+	Toggle(String),
+	Others(String),
+	All(bool),
+}
+
+/// A discipline header in the Pages list: chevron, color, name, page count.
+/// Click folds it; right-click offers fold all / others. `pinned` draws it
+/// over the list (sticky at the top).
+#[allow(clippy::too_many_arguments)]
+fn group_header(ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, id: egui::Id, key: &str, color: Color32, count: usize, folded: bool, pinned: bool) -> Option<Fold> {
+	let resp = ui.interact(rect, id, Sense::click());
+	let name = key.replace('/', " › ");
+	resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{name}, {count} page{}", if count == 1 { "" } else { "s" })));
+	let width = rect.width();
+	let painter = ui.painter();
+	if pinned {
+		painter.rect_filled(rect, 0.0, p.panel);
+	}
+	if resp.hovered() {
+		painter.rect_filled(rect.shrink2(Vec2::new(0.0, 2.0)), 4.0, p.hover);
+		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+	}
+	let c = rect.left_center();
+	painter.text(c + Vec2::new(INSET + 5.0, 0.0), egui::Align2::CENTER_CENTER, if folded { i::CHEVRON_RIGHT } else { i::CHEVRON_DOWN }, theme::icon_font(11.0), p.muted);
+	painter.circle_filled(c + Vec2::new(INSET + 18.0, 0.0), 3.5, color);
+	let mut job = egui::text::LayoutJob::simple_singleline(name.to_uppercase(), theme::semibold(10.5), p.text2);
+	job.wrap = egui::text::TextWrapping::truncate_at_width((width - 70.0).max(20.0));
+	let label = painter.layout_job(job);
+	painter.galley(c + Vec2::new(INSET + 28.0, -label.size().y / 2.0), label, p.text2);
+	painter.text(rect.right_center() - Vec2::new(INSET, 0.0), egui::Align2::RIGHT_CENTER, count.to_string(), egui::FontId::proportional(11.0), p.muted);
+	painter.line_segment([rect.left_bottom() + Vec2::new(0.0, -0.5), rect.right_bottom() + Vec2::new(0.0, -0.5)], Stroke::new(1.0, p.border));
+	let mut out = None;
+	let resp = resp.on_hover_text(if folded { "Click to expand · right-click for more" } else { "Click to collapse · right-click for more" });
+	if resp.clicked() {
+		out = Some(Fold::Toggle(key.to_string()));
+	}
+	resp.context_menu(|ui| {
+		crate::theme::menu_rows(ui);
+		if ui.button(format!("{}  Collapse the other groups", i::CHEVRONS_DOWN_UP)).clicked() {
+			out = Some(Fold::Others(key.to_string()));
+			ui.close();
+		}
+		if ui.button(format!("{}  Collapse all groups", i::CHEVRONS_DOWN_UP)).clicked() {
+			out = Some(Fold::All(true));
+			ui.close();
+		}
+		if ui.button(format!("{}  Expand all groups", i::CHEVRONS_UP_DOWN)).clicked() {
+			out = Some(Fold::All(false));
+			ui.close();
+		}
+	});
+	out
 }
 
 impl LeftPanel {
@@ -78,44 +146,36 @@ impl LeftPanel {
 				v
 			}
 		};
-		ui.horizontal_wrapped(|ui| {
-			ui.spacing_mut().item_spacing.x = 2.0;
-			if widgets::icon_button(ui, p, i::ROTATE_CW, "Rotate clockwise", false).clicked() {
-				action = Some(PageAction::Rotate { pages: picked.clone(), quarter_turns: 1 });
-			}
-			if widgets::icon_button(ui, p, i::ROTATE_CCW, "Rotate counter-clockwise", false).clicked() {
-				action = Some(PageAction::Rotate { pages: picked.clone(), quarter_turns: 3 });
-			}
-			if widgets::icon_button(ui, p, i::FILE_PLUS, "Insert blank page after", false).clicked() {
-				action = Some(PageAction::InsertBlank { at: picked.last().copied().unwrap_or(doc.page) + 1 });
-			}
-			if widgets::icon_button(ui, p, i::FILE_INPUT, "Insert pages from a PDF after", false).clicked() {
-				action = Some(PageAction::InsertFile { at: picked.last().copied().unwrap_or(doc.page) + 1 });
-			}
-			if widgets::icon_button(ui, p, i::FILE_OUTPUT, "Extract selected pages to a new PDF", false).clicked() {
-				action = Some(PageAction::Extract { pages: picked.clone() });
-			}
-			if widgets::icon_button(ui, p, i::SPLIT, "Split document…", false).clicked() {
-				action = Some(PageAction::Split);
-			}
-			if widgets::icon_button(ui, p, i::COMBINE, "Merge PDFs…", false).clicked() {
-				action = Some(PageAction::Merge);
-			}
-			if widgets::icon_button(ui, p, i::TRASH_2, "Delete selected pages", false).clicked() && n > picked.len() as u32 {
-				action = Some(PageAction::Delete { pages: picked.clone() });
-			}
-			if widgets::icon_button(ui, p, i::REFRESH_CW, "Slip-sheet: replace sheets with a new revision…", false).clicked() {
-				action = Some(PageAction::SlipSheet);
-			}
-		});
+		let target = page_tools::Target { count: n, page: doc.page, pages: &picked, picked: !self.picked.is_empty() };
+		ui.add_space(2.0);
+		if let Some(a) = page_tools::row(ui, p, &target) {
+			action = Some(a);
+		}
+		ui.add_space(4.0);
 		// Disciplines from the document map: one compact filter, and the list grouped under them.
 		let map = doc.map.clone().filter(|m| m.sheets.len() > 1);
 		let groups = map.as_ref().map(crate::graph_view::discipline_groups).unwrap_or_default();
 		let grouped = groups.iter().map(|g| g.subs.len()).sum::<usize>() > 1;
 		if let (Some(map), true) = (&map, grouped) {
-			ui.add_space(2.0);
-			let w = ui.available_width() - 2.0;
-			crate::graph_view::discipline_menu(ui, p, map, &mut doc.map_filter, w);
+			ui.horizontal(|ui| {
+				ui.spacing_mut().item_spacing.x = 2.0;
+				ui.add_space(INSET);
+				// Room for collapse/expand on the right, and the same inset as the left.
+				let w = ui.available_width() - INSET - 28.0;
+				crate::graph_view::discipline_menu(ui, p, map, &mut doc.map_filter, w);
+				let open = self.head_keys.iter().any(|k| !doc.folded_groups.contains(k));
+				let (icon, label) = if open { (i::CHEVRONS_DOWN_UP, "Collapse all groups") } else { (i::CHEVRONS_UP_DOWN, "Expand all groups") };
+				let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+				if widgets::tool_button_at(ui, p, r, ui.id().with("fold-all"), icon, label, label, !self.head_keys.is_empty(), false, false).clicked() {
+					if open {
+						doc.folded_groups.extend(self.head_keys.iter().cloned());
+					} else {
+						doc.folded_groups.clear();
+					}
+					// Keep the group being read at the top.
+					self.anchor = self.top_head.clone();
+				}
+			});
 			ui.add_space(2.0);
 		}
 		let shown: Vec<u32> = doc.filtered_pages().unwrap_or_else(|| (1..=n).collect());
@@ -127,7 +187,9 @@ impl LeftPanel {
 		} else {
 			format!("{n} page{} · click a thumbnail's corner to pick several", if n == 1 { "" } else { "s" })
 		};
-		widgets::hint(ui, p, &label);
+		egui::Frame::new().inner_margin(egui::Margin { left: INSET as i8, right: INSET as i8, top: 0, bottom: 0 }).show(ui, |ui| {
+			widgets::hint(ui, p, &label);
+		});
 		if !self.picked.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
 			self.picked.clear();
 		}
@@ -174,7 +236,7 @@ impl LeftPanel {
 					if pages.is_empty() {
 						continue;
 					}
-					let folded = self.folded.contains(key);
+					let folded = doc.folded_groups.contains(key);
 					rows.push(Row::Head(key.clone(), g.color, pages.len(), folded));
 					seen.extend(&pages);
 					if !folded {
@@ -185,7 +247,7 @@ impl LeftPanel {
 			let rest: Vec<u32> = shown.iter().copied().filter(|pg| !seen.contains(pg)).collect();
 			if !rest.is_empty() {
 				let key = "Not in the map".to_string();
-				let folded = self.folded.contains(&key);
+				let folded = doc.folded_groups.contains(&key);
 				rows.push(Row::Head(key, p.muted, rest.len(), folded));
 				if !folded {
 					rows.extend(rest.into_iter().map(Row::Page));
@@ -194,41 +256,39 @@ impl LeftPanel {
 		} else {
 			rows.extend(shown.iter().copied().map(Row::Page));
 		}
-		const HEAD_H: f32 = 30.0;
 		let heights: Vec<f32> = rows.iter().map(|r| if matches!(r, Row::Head(..)) { HEAD_H } else { row_h }).collect();
+		let tops: Vec<f32> = heights
+			.iter()
+			.scan(0.0, |y, h| {
+				let top = *y;
+				*y += h;
+				Some(top)
+			})
+			.collect();
 		let total: f32 = heights.iter().sum();
-		let mut toggle: Option<String> = None;
-		ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, vp| {
+		self.head_keys = rows.iter().filter_map(|r| if let Row::Head(k, ..) = r { Some(k.clone()) } else { None }).collect();
+		let mut fold: Option<Fold> = None;
+		let mut scroll = ScrollArea::vertical().auto_shrink(false);
+		if let Some(key) = self.anchor.take() {
+			if let Some(k) = rows.iter().position(|r| matches!(r, Row::Head(h, ..) if *h == key)) {
+				scroll = scroll.vertical_scroll_offset(tops[k]);
+			}
+		}
+		let mut top_head = None;
+		scroll.show_viewport(ui, |ui, vp| {
 			ui.set_max_width(width);
 			let (full, _) = ui.allocate_exact_size(Vec2::new(width, total), Sense::hover());
-			let mut y = 0.0;
 			for (k, r) in rows.iter().enumerate() {
 				let h = heights[k];
-				let top = y;
-				y += h;
+				let top = tops[k];
 				if top + h < vp.min.y || top > vp.max.y {
 					continue;
 				}
 				let rect = egui::Rect::from_min_size(egui::pos2(full.left(), full.top() + top), Vec2::new(width, h));
 				let page = match r {
 					Row::Head(key, color, count, folded) => {
-						let resp = ui.interact(rect, ui.id().with(("disc", key)), Sense::click());
-						let painter = ui.painter();
-						if resp.hovered() {
-							painter.rect_filled(rect.shrink2(Vec2::new(0.0, 2.0)), 4.0, p.hover);
-							ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-						}
-						let c = rect.left_center();
-						painter.text(c + Vec2::new(8.0, 0.0), egui::Align2::CENTER_CENTER, if *folded { i::CHEVRON_RIGHT } else { i::CHEVRON_DOWN }, theme::icon_font(11.0), p.muted);
-						painter.circle_filled(c + Vec2::new(22.0, 0.0), 3.5, *color);
-						let mut job = egui::text::LayoutJob::simple_singleline(key.replace('/', " › ").to_uppercase(), theme::semibold(10.5), p.text2);
-						job.wrap = egui::text::TextWrapping::truncate_at_width((width - 70.0).max(20.0));
-						let label = painter.layout_job(job);
-						painter.galley(c + Vec2::new(32.0, -label.size().y / 2.0), label, p.text2);
-						painter.text(rect.right_center() - Vec2::new(6.0, 0.0), egui::Align2::RIGHT_CENTER, count.to_string(), egui::FontId::proportional(11.0), p.muted);
-						painter.line_segment([rect.left_bottom() + Vec2::new(0.0, -1.0), rect.right_bottom() + Vec2::new(0.0, -1.0)], Stroke::new(1.0, p.border));
-						if resp.clicked() {
-							toggle = Some(key.clone());
+						if let Some(f) = group_header(ui, p, rect, ui.id().with(("disc", key)), key, *color, *count, *folded, false) {
+							fold = Some(f);
 						}
 						continue;
 					}
@@ -291,6 +351,7 @@ impl LeftPanel {
 						}
 					}
 					resp.context_menu(|ui| {
+						crate::theme::menu_rows(ui);
 						if ui.button(format!("{}  Rotate clockwise", i::ROTATE_CW)).clicked() {
 							action = Some(PageAction::Rotate { pages: vec![page], quarter_turns: 1 });
 							ui.close();
@@ -323,12 +384,47 @@ impl LeftPanel {
 					ui.add_space(6.0);
 				});
 			}
-		});
-		if let Some(k) = toggle {
-			if !self.folded.remove(&k) {
-				self.folded.insert(k);
+			// Sticky header: the group scrolled into stays pinned at the top, pushed
+			// up by the next group's header as it arrives.
+			let pinned = rows.iter().enumerate().filter(|(k, r)| matches!(r, Row::Head(..)) && tops[*k] < vp.min.y).map(|(k, _)| k).next_back();
+			if let Some(k) = pinned {
+				if let Row::Head(key, color, count, folded) = &rows[k] {
+					let next = rows.iter().enumerate().skip(k + 1).find(|(_, r)| matches!(r, Row::Head(..))).map(|(j, _)| tops[j]).unwrap_or(f32::INFINITY);
+					let y = vp.min.y.min(next - HEAD_H);
+					let rect = egui::Rect::from_min_size(egui::pos2(full.left(), full.top() + y), Vec2::new(width, HEAD_H));
+					top_head = Some(key.clone());
+					if let Some(f) = group_header(ui, p, rect, ui.id().with(("disc-pinned", key)), key, *color, *count, *folded, true) {
+						// Folding from the pinned header keeps that header in view.
+						if matches!(f, Fold::Toggle(_)) {
+							self.anchor = Some(key.clone());
+						}
+						fold = Some(f);
+					}
+				}
 			}
+		});
+		match fold {
+			Some(Fold::Toggle(k)) => {
+				if !doc.folded_groups.remove(&k) {
+					doc.folded_groups.insert(k);
+				}
+			}
+			Some(Fold::Others(k)) => {
+				doc.folded_groups.extend(self.head_keys.iter().filter(|x| **x != k).cloned());
+				doc.folded_groups.remove(&k);
+				self.anchor = Some(k);
+			}
+			Some(Fold::All(true)) => {
+				doc.folded_groups.extend(self.head_keys.iter().cloned());
+				self.anchor = top_head.clone();
+			}
+			Some(Fold::All(false)) => {
+				doc.folded_groups.clear();
+				self.anchor = top_head.clone();
+			}
+			None => {}
 		}
+		self.top_head = top_head;
 		action
 	}
 

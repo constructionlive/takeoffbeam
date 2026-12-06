@@ -119,3 +119,5 @@ pub const FILE: &str = "\u{e0c4}";
 pub const GALLERY_VERTICAL: &str = "\u{e4d5}";
 pub const BOOK_OPEN: &str = "\u{e063}";
 pub const LAYOUT_GRID: &str = "\u{e104}";
+pub const CHEVRONS_DOWN_UP: &str = "\u{e227}";
+pub const CHEVRONS_UP_DOWN: &str = "\u{e210}";

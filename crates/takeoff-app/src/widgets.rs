@@ -22,6 +22,74 @@ pub fn icon_button(ui: &mut Ui, p: &Palette, icon: &str, tip: &str, active: bool
 	resp.on_hover_text(tip)
 }
 
+/// Compact toolbar button drawn in `rect`: subtle hover and pressed fills,
+/// a dimmed disabled state, red on hover when `danger`. `label` is its name for
+/// screen readers and tests; `tip` the tooltip. `open` shows a menu it opened.
+#[allow(clippy::too_many_arguments)]
+pub fn tool_button_at(ui: &mut Ui, p: &Palette, rect: egui::Rect, id: egui::Id, icon: &str, label: &str, tip: &str, enabled: bool, danger: bool, open: bool) -> Response {
+	let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+	resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+	let painter = ui.painter();
+	let pressed = enabled && resp.is_pointer_button_down_on();
+	let hot = enabled && resp.hovered();
+	if pressed || open {
+		painter.rect_filled(rect, 5.0, if danger { p.danger.gamma_multiply(0.28) } else { p.border });
+	} else if hot {
+		painter.rect_filled(rect, 5.0, if danger { p.danger.gamma_multiply(0.16) } else { p.hover });
+	}
+	let color = if !enabled {
+		p.muted.gamma_multiply(0.45)
+	} else if danger && (hot || pressed) {
+		p.danger
+	} else if hot || pressed || open {
+		p.text
+	} else {
+		p.text2
+	};
+	painter.text(rect.center(), Align2::CENTER_CENTER, icon, theme::icon_font(15.0), color);
+	// A disabled button only senses hover, so its tooltip still says why.
+	resp.on_hover_text(tip)
+}
+
+/// Thin vertical divider between toolbar groups, centered in `rect`.
+pub fn tool_separator(ui: &Ui, p: &Palette, rect: egui::Rect) {
+	let x = rect.center().x.round() + 0.5;
+	ui.painter().line_segment([egui::pos2(x, rect.center().y - 8.0), egui::pos2(x, rect.center().y + 8.0)], Stroke::new(1.0, p.muted.gamma_multiply(0.45)));
+}
+
+/// Three-dot "typing" indicator used for every busy state in the app. `dot`
+/// is the dot diameter (4.5 sits just under the x-height of 12–13 px text).
+/// The dots swell and lift one after another in the muted text color, the
+/// active one warming to the accent orange; the row is vertically centered on
+/// the surrounding text line. Keeps repainting while it is shown.
+pub fn loading_dots(ui: &mut Ui, dot: f32) -> Response {
+	let p = theme::palette(ui.ctx());
+	let gap = dot * 0.8;
+	let row = ui.text_style_height(&egui::TextStyle::Body).max(dot * 2.4);
+	let (rect, resp) = ui.allocate_exact_size(Vec2::new(dot * 3.0 + gap * 2.0, row), Sense::hover());
+	resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, "Loading"));
+	if ui.is_rect_visible(rect) {
+		let t = ui.input(|i| i.time) as f32;
+		let period = 1.2;
+		for k in 0..3 {
+			// Each dot gets a short bump (0..1..0) in its own slice of the cycle.
+			let s = (t / period - k as f32 * 0.18).rem_euclid(1.0);
+			let bump = if s < 0.4 { (s / 0.4 * std::f32::consts::PI).sin() } else { 0.0 };
+			let x = rect.left() + dot * 0.5 + k as f32 * (dot + gap);
+			let c = egui::pos2(x, rect.center().y - bump * dot * 0.35);
+			let color = lerp_color(p.muted, p.accent, bump).gamma_multiply(0.55 + 0.45 * bump);
+			ui.painter().circle_filled(c, dot * 0.5 * (0.8 + 0.2 * bump), color);
+		}
+		ui.ctx().request_repaint();
+	}
+	resp
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+	let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+	Color32::from_rgba_unmultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
+}
+
 /// Text+icon button used in toolbars and panels.
 pub fn ghost_button(ui: &mut Ui, p: &Palette, icon: &str, label: &str) -> Response {
 	let text = if icon.is_empty() { label.to_string() } else if label.is_empty() { icon.to_string() } else { format!("{icon}  {label}") };

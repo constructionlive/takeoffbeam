@@ -175,7 +175,9 @@ impl SlipReview {
 		match c {
 			Choice::Skip => "Skip".into(),
 			Choice::Replace(t) => format!("Replace {}", self.target_name(t)),
-			Choice::Append(d) if self.docs.len() > 1 => format!("Add to {} as a new sheet", self.doc_names[d]),
+			Choice::Append(d) if self.docs.len() > 1 => {
+				format!("Add to {} as a new sheet", self.doc_names[d])
+			}
 			Choice::Append(_) => "Add as a new sheet".into(),
 		}
 	}
@@ -216,13 +218,13 @@ impl SlipReview {
 			match &self.stage {
 				Stage::Reading(_) => {
 					ui.horizontal(|ui| {
-						ui.spinner();
+						crate::widgets::loading_dots(ui, 4.5);
 						ui.label(RichText::new("Reading sheet numbers…").color(p.text2));
 					});
 				}
 				Stage::Applying(_) => {
 					ui.horizontal(|ui| {
-						ui.spinner();
+						crate::widgets::loading_dots(ui, 4.5);
 						ui.label(RichText::new("Replacing sheets and checking what changed…").color(p.text2));
 					});
 				}
