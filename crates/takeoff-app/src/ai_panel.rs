@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextureHandle};
 use parking_lot::Mutex;
 use takeoff_agent::channel::{self, Channel, ChannelModel, ChannelStatus, ToolHost};
-use takeoff_agent::{AgentContext, AgentEvent, ChatSession, ProviderConfig, Role, TurnHandle, UserImage, ViewAttachment};
+use takeoff_agent::{AgentContext, AgentEvent, ChatSession, LateMessage, ProviderConfig, Role, TurnHandle, UserImage, ViewAttachment};
 use takeoff_models::catalog;
 use takeoff_models::download::{DownloadHandle, DownloadState};
 use takeoff_models::fit::{CacheType, FitReport, Verdict};
@@ -60,6 +60,42 @@ struct StepMeta {
 enum LiveItem {
 	Text(String),
 	Step(Step),
+	/// A message the estimator sent while the turn ran, where the agent read it.
+	User(LateMessage),
+}
+
+/// A message on its way to the AI: its words and what the estimator was
+/// looking at when they wrote it (so a queued one goes out as it was meant).
+#[derive(Clone)]
+struct Outgoing {
+	id: u64,
+	/// The drawing it was written on.
+	doc: PathBuf,
+	/// With a line per attached file (see [`with_file_notes`]).
+	text: String,
+	page: u32,
+	region: Option<(f64, f64, f64, f64)>,
+	selected: Vec<String>,
+	attachments: Vec<ViewAttachment>,
+	images: Vec<UserImage>,
+	/// Queued before a Stop (or a failed turn): it waits for the estimator to send it.
+	held: bool,
+}
+
+impl Outgoing {
+	fn late(&self) -> LateMessage {
+		LateMessage { id: self.id, text: self.text.clone(), current_page: self.page, visible_region: self.region, selected_ids: self.selected.clone(), attachments: self.attachments.clone(), images: self.images.clone() }
+	}
+	fn from_late(m: LateMessage, doc: PathBuf, held: bool) -> Self {
+		Self { id: m.id, doc, text: m.text, page: m.current_page, region: m.visible_region, selected: m.selected_ids, attachments: m.attachments, images: m.images, held }
+	}
+}
+
+/// A queued message as the composer lists it.
+pub(super) struct QueuedRow {
+	id: u64,
+	text: String,
+	held: bool,
 }
 
 #[derive(Default)]
@@ -69,7 +105,8 @@ struct Live {
 	reasoning: String,
 	error: Option<String>,
 	started: Option<Instant>,
-	/// Transcript entries that existed when the turn began (the rest is drawn live).
+	/// Transcript entries that existed when the turn began, counting any
+	/// compaction drops later ([`ChatSession::transcript_mark`]); the rest is drawn live.
 	transcript_len: usize,
 	/// The message being answered.
 	asked: String,
@@ -199,8 +236,15 @@ pub struct AiPanel {
 	mapping: Option<PathBuf>,
 	live: Live,
 	input: String,
-	/// Message waiting for the local model to finish loading.
-	queued: Option<String>,
+	/// Message waiting for the local model to finish loading, as it will go
+	/// out: what was attached when it was sent is in it, not in the composer.
+	queued: Option<Outgoing>,
+	/// Messages written while the AI worked, oldest first. The built-in agent
+	/// takes them into its running turn (see [`Self::pump_outbox`]); the rest
+	/// start turns of their own, one at a time, when it's done.
+	outbox: Vec<Outgoing>,
+	/// The last [`Outgoing::id`] handed out.
+	next_id: u64,
 	pub server: Option<LlamaServer>,
 	server_state: ServerState,
 	server_polled: Instant,
@@ -269,6 +313,8 @@ impl AiPanel {
 			live: Live::default(),
 			input: String::new(),
 			queued: None,
+			outbox: Vec::new(),
+			next_id: 0,
 			server: None,
 			server_state: ServerState::Stopped,
 			server_polled: Instant::now(),
@@ -409,11 +455,17 @@ impl AiPanel {
 	#[doc(hidden)]
 	pub fn debug_turn(&mut self, path: &Path, asked: &str) -> crossbeam_channel::Sender<AgentEvent> {
 		let (tx, handle) = TurnHandle::debug();
-		let transcript_len = self.session(path).lock().transcript().len();
+		let transcript_len = self.session(path).lock().transcript_mark();
 		self.turn = Some(handle);
 		self.turn_doc = Some(path.to_path_buf());
 		self.live = Live { started: Some(Instant::now()), transcript_len, asked: asked.into(), ..Default::default() };
 		tx
+	}
+
+	/// Read the running turn's late messages, as the agent does between steps (tests).
+	#[doc(hidden)]
+	pub fn debug_read_late(&mut self) -> Vec<LateMessage> {
+		self.turn.as_ref().map(|t| t.take_back_all()).unwrap_or_default()
 	}
 
 	#[doc(hidden)]
@@ -444,15 +496,28 @@ impl AiPanel {
 	}
 
 	/// The turn is over: save the chat; the transcript shows it from now on.
+	/// Messages it didn't get to read go back in the queue; after Stop or an
+	/// error the whole queue waits for the estimator.
 	fn end_turn(&mut self) {
-		self.turn = None;
+		let unread = self.turn.take().map(|t| t.take_back_all()).unwrap_or_default();
 		self.mapping = None;
-		if let Some(p) = self.turn_doc.take() {
-			self.save_session(&p);
-		}
 		let error = self.live.error.take();
 		let stopped = self.live.stopping;
+		if let Some(p) = self.turn_doc.take() {
+			self.save_session(&p);
+			self.outbox.extend(unread.into_iter().map(|m| Outgoing::from_late(m, p.clone(), false)));
+			self.outbox.sort_by_key(|m| m.id);
+		}
+		if stopped || error.is_some() {
+			self.hold_outbox();
+		}
 		self.live = Live { error: error.filter(|_| !stopped), stopped, ..Default::default() };
+	}
+
+	fn hold_outbox(&mut self) {
+		for m in &mut self.outbox {
+			m.held = true;
+		}
 	}
 
 	// ── Model selection ─────────────────────────────────────────────────
@@ -687,41 +752,16 @@ impl AiPanel {
 		if text.trim().is_empty() || self.turn.is_some() {
 			return;
 		}
-		takeoff_agent::set_local_thinking(settings.local_thinking);
-		// What goes to the AI: the message plus a line per attached file. The
-		// files stay attached until a turn actually starts (not while queued).
-		let full = with_file_notes(&text, &self.attached_files);
-		if let Some((ch, model)) = channel_model(&settings.model) {
-			let model = model.to_string();
-			match self.start_channel_turn(ch, model, full, doc, settings) {
-				Ok(()) => self.attached_files.clear(),
-				Err(e) => self.live = Live { error: Some(e), ..Default::default() },
+		// The composer's attachments stay if it can't be sent at all.
+		let m = self.compose(&text, doc);
+		match self.start(&m, doc, settings) {
+			Ok(()) => self.clear_attachments(),
+			// It waits for the model as written: its attachments leave the composer
+			// with it, so nothing written meanwhile can take them.
+			Err(e) if e == "loading" => {
+				self.clear_attachments();
+				self.queued = Some(m);
 			}
-			return;
-		}
-		match self.provider(settings) {
-			Ok(provider) => {
-				let session = self.session(&doc.path);
-				let ctx = AgentContext {
-					doc: doc.doc.clone(),
-					pdf_path: doc.path.clone(),
-					current_page: doc.page,
-					visible_region: visible_region(doc),
-					selected_ids: doc.selection.iter().cloned().collect(),
-					provider,
-					workspace: settings.workspace(),
-					others: self.others.iter().filter(|o| o.path != doc.path).cloned().collect(),
-					attachments: self.attached.clone(),
-					images: self.attached_images.clone(),
-				};
-				let transcript_len = session.lock().transcript().len();
-				self.live = Live { started: Some(Instant::now()), transcript_len, asked: full.clone(), asked_attachments: std::mem::take(&mut self.attached), asked_images: std::mem::take(&mut self.attached_images), ..Default::default() };
-				self.attached_files.clear();
-				self.turn = Some(takeoff_agent::start_turn(session, ctx, full));
-				self.turn_doc = Some(doc.path.clone());
-				self.queued = None;
-			}
-			Err(e) if e == "loading" => self.queued = Some(text),
 			Err(e) => {
 				self.live = Live { error: Some(e), ..Default::default() };
 				self.queued = None;
@@ -729,9 +769,193 @@ impl AiPanel {
 		}
 	}
 
+	/// The message being written, with what the estimator is looking at now.
+	/// What goes to the AI: the words plus a line per attached file.
+	fn compose(&mut self, text: &str, doc: &OpenDoc) -> Outgoing {
+		self.next_id += 1;
+		Outgoing {
+			id: self.next_id,
+			doc: doc.path.clone(),
+			text: with_file_notes(text, &self.attached_files),
+			page: doc.page,
+			region: visible_region(doc),
+			selected: doc.selection.iter().cloned().collect(),
+			attachments: self.attached.clone(),
+			images: self.attached_images.clone(),
+			held: false,
+		}
+	}
+
+	fn clear_attachments(&mut self) {
+		self.attached.clear();
+		self.attached_images.clear();
+		self.attached_files.clear();
+	}
+
+	/// Start a turn on `m` (written on `doc`). Err("loading"): the local model
+	/// is still loading.
+	fn start(&mut self, m: &Outgoing, doc: &OpenDoc, settings: &Settings) -> Result<(), String> {
+		takeoff_agent::set_local_thinking(settings.local_thinking);
+		if let Some((ch, model)) = channel_model(&settings.model) {
+			return self.start_channel_turn(ch, model.to_string(), m, doc, settings);
+		}
+		let provider = self.provider(settings)?;
+		let session = self.session(&doc.path);
+		let ctx = AgentContext {
+			doc: doc.doc.clone(),
+			pdf_path: doc.path.clone(),
+			current_page: m.page,
+			visible_region: m.region,
+			selected_ids: m.selected.clone(),
+			provider,
+			workspace: settings.workspace(),
+			others: self.others.iter().filter(|o| o.path != doc.path).cloned().collect(),
+			attachments: m.attachments.clone(),
+			images: m.images.clone(),
+		};
+		let transcript_len = session.lock().transcript_mark();
+		self.live = Live { started: Some(Instant::now()), transcript_len, asked: m.text.clone(), asked_attachments: m.attachments.clone(), asked_images: m.images.clone(), ..Default::default() };
+		self.turn = Some(takeoff_agent::start_turn(session, ctx, m.text.clone()));
+		self.turn_doc = Some(doc.path.clone());
+		self.queued = None;
+		Ok(())
+	}
+
+	/// Queue a message written while the AI works (it goes out as written,
+	/// with what was on screen and attached then). The composer clears.
+	fn enqueue(&mut self, text: String, doc: &OpenDoc, settings: &Settings) {
+		let m = self.compose(&text, doc);
+		self.clear_attachments();
+		self.outbox.push(m);
+		self.pump_outbox(Some(doc), settings);
+	}
+
+	/// Move the queue along. A running built-in agent on the same drawing takes
+	/// its messages and reads them after its current step; otherwise, once
+	/// the AI is free, the next one starts a turn of its own. Held ones wait.
+	fn pump_outbox(&mut self, doc: Option<&OpenDoc>, settings: &Settings) {
+		if let Some(t) = &self.turn {
+			if self.live.stopping || !t.takes_late() {
+				return;
+			}
+			let here = self.turn_doc.clone();
+			let mut k = 0;
+			while k < self.outbox.len() {
+				if self.outbox[k].held || Some(&self.outbox[k].doc) != here.as_ref() {
+					k += 1;
+					continue;
+				}
+				let m = self.outbox.remove(k);
+				if let Err(back) = t.send_late(m.late()) {
+					self.outbox.insert(k, Outgoing::from_late(*back, m.doc, false));
+					return;
+				}
+			}
+			return;
+		}
+		if self.busy() {
+			return;
+		}
+		let Some(doc) = doc else { return };
+		let Some(k) = self.outbox.iter().position(|m| !m.held && m.doc == doc.path) else {
+			return;
+		};
+		let m = self.outbox.remove(k);
+		match self.start(&m, doc, settings) {
+			Ok(()) => {}
+			Err(e) if e == "loading" => {
+				// Tried again next frame, unless the model failed to load: it never will be.
+				self.outbox.insert(k, m);
+				if let ServerState::Failed(log) = &self.server_state {
+					let why = model_failed(log);
+					self.hold_all(why);
+				}
+			}
+			Err(e) => {
+				self.live = Live { error: Some(e), ..Default::default() };
+				self.outbox.insert(k, Outgoing { held: true, ..m });
+			}
+		}
+	}
+
+	/// The message waiting for the local model. Ready: it goes out (from another
+	/// drawing than its own it joins the queue instead). Failed: it is held
+	/// with the rest of the queue, and the chat says why.
+	fn pump_waiting(&mut self, doc: Option<&OpenDoc>, settings: &Settings) {
+		if self.queued.is_none() {
+			return;
+		}
+		if let ServerState::Failed(log) = &self.server_state {
+			let why = model_failed(log);
+			self.hold_all(why);
+			return;
+		}
+		if self.server_state != ServerState::Ready {
+			return;
+		}
+		let Some(doc) = doc.filter(|d| self.queued.as_ref().is_some_and(|m| m.doc == d.path)) else {
+			self.requeue_waiting();
+			return;
+		};
+		let Some(m) = self.queued.take() else { return };
+		match self.start(&m, doc, settings) {
+			Ok(()) => {}
+			Err(e) if e == "loading" => self.queued = Some(m),
+			Err(e) => {
+				self.queued = Some(m);
+				self.hold_all(e);
+			}
+		}
+	}
+
+	/// The message waiting for the model joins the queue, in its place (oldest first).
+	fn requeue_waiting(&mut self) {
+		if let Some(m) = self.queued.take() {
+			self.outbox.push(m);
+			self.outbox.sort_by_key(|m| m.id);
+		}
+	}
+
+	/// Nothing can go out (the model didn't load): the queue, and the message
+	/// waiting for the model with it, waits for the estimator; the chat says why.
+	fn hold_all(&mut self, why: String) {
+		self.requeue_waiting();
+		self.hold_outbox();
+		self.live.error = Some(why);
+	}
+
+	/// The queue on `path`, as the composer lists it (taken in by the running
+	/// turn but not read yet, too), oldest first.
+	pub(super) fn queued_rows(&self, path: &Path) -> Vec<QueuedRow> {
+		let mut rows: Vec<QueuedRow> = self.outbox.iter().filter(|m| m.doc == path).map(|m| QueuedRow { id: m.id, text: m.text.clone(), held: m.held }).collect();
+		if let Some(t) = self.turn.as_ref().filter(|_| self.turn_doc.as_deref() == Some(path)) {
+			rows.extend(t.late_unread().into_iter().map(|m| QueuedRow { id: m.id, text: m.text, held: false }));
+		}
+		rows.sort_by_key(|r| r.id);
+		rows
+	}
+
+	/// × on a queued message: it won't be sent (unless the agent already read it).
+	pub(super) fn unqueue(&mut self, id: u64) {
+		self.outbox.retain(|m| m.id != id);
+		if let Some(t) = &self.turn {
+			t.take_back(id);
+		}
+	}
+
+	/// Send on a held message: it rejoins the queue (and goes now if the AI is free).
+	pub(super) fn release(&mut self, id: u64, doc: &OpenDoc, settings: &Settings) {
+		// A stopped turn still winding down ends first: its end holds the whole queue.
+		self.settle_stopped();
+		if let Some(m) = self.outbox.iter_mut().find(|m| m.id == id) {
+			m.held = false;
+		}
+		self.pump_outbox(Some(doc), settings);
+	}
+
 	/// A turn on the estimator's Claude Code / Codex: the CLI runs the
 	/// conversation, the app serves it the drawing tools.
-	fn start_channel_turn(&mut self, ch: Channel, model: String, text: String, doc: &OpenDoc, settings: &Settings) -> Result<(), String> {
+	fn start_channel_turn(&mut self, ch: Channel, model: String, m: &Outgoing, doc: &OpenDoc, settings: &Settings) -> Result<(), String> {
 		let exe = channel::find_exe(ch).ok_or_else(|| format!("{} isn't installed on this computer. See Models → Subscriptions.", ch.name()))?;
 		if !self.hosts.get(&doc.path).is_some_and(|h| h.serves(&doc.doc)) {
 			let host = ToolHost::start(doc.doc.clone(), doc.path.clone())?;
@@ -746,16 +970,16 @@ impl AiPanel {
 			workdir: channel_workdir(),
 			workspace: settings.workspace(),
 			others: self.others.iter().filter(|o| o.path != doc.path).cloned().collect(),
-			attachments: self.attached.clone(),
-			images: self.attached_images.clone(),
+			attachments: m.attachments.clone(),
+			images: m.images.clone(),
 			sweeps,
-			current_page: doc.page,
-			visible_region: visible_region(doc),
-			selected_ids: doc.selection.iter().cloned().collect(),
+			current_page: m.page,
+			visible_region: m.region,
+			selected_ids: m.selected.clone(),
 		};
-		let transcript_len = session.lock().transcript().len();
-		self.live = Live { started: Some(Instant::now()), transcript_len, asked: text.clone(), asked_attachments: std::mem::take(&mut self.attached), asked_images: std::mem::take(&mut self.attached_images), ..Default::default() };
-		self.turn = Some(channel::start_turn(&self.hosts[&doc.path], session, turn, text));
+		let transcript_len = session.lock().transcript_mark();
+		self.live = Live { started: Some(Instant::now()), transcript_len, asked: m.text.clone(), asked_attachments: m.attachments.clone(), asked_images: m.images.clone(), ..Default::default() };
+		self.turn = Some(channel::start_turn(&self.hosts[&doc.path], session, turn, m.text.clone()));
 		self.turn_doc = Some(doc.path.clone());
 		self.queued = None;
 		Ok(())
@@ -812,17 +1036,11 @@ impl AiPanel {
 			}
 			ctx.request_repaint_after(Duration::from_millis(500));
 		}
-		if let (Some(q), Some(d)) = (self.queued.clone(), doc.as_deref()) {
-			if self.server_state == ServerState::Ready {
-				self.send(q, d, settings);
-			} else if let ServerState::Failed(e) = &self.server_state {
-				self.live.error = Some(format!("The local model failed to start: {}", e.lines().last().unwrap_or(e)));
-				self.queued = None;
-			}
-		}
+		self.pump_waiting(doc.as_deref(), settings);
 		if self.queued.is_none() {
 			self.restore_held();
 		}
+		self.pump_outbox(doc.as_deref(), settings);
 		let Some(turn) = &self.turn else { return };
 		let mut finished = false;
 		let mut disconnected = false;
@@ -897,12 +1115,17 @@ impl AiPanel {
 					self.usage.1 += completion_tokens;
 				}
 				AgentEvent::Error(e) => self.live.error = Some(e),
+				// In the session now (even after Stop): show it where it was read.
+				AgentEvent::Late(m) => self.live.items.push(LiveItem::User(m)),
 				AgentEvent::Done { .. } => finished = true,
 			}
 		}
 		if finished || disconnected {
 			self.end_turn();
 			canvas.ghost = None;
+			// The next queued message starts at once.
+			self.pump_outbox(doc.as_deref(), settings);
+			ctx.request_repaint();
 		} else {
 			ctx.request_repaint_after(Duration::from_millis(80));
 		}
@@ -910,6 +1133,7 @@ impl AiPanel {
 
 	/// Stop now: the agent drops its model calls and tools within ~50 ms;
 	/// the chat shows the running steps stopped at once.
+	/// Queued messages stay, held: none goes out until the estimator sends it.
 	pub fn stop(&mut self) {
 		if let Some(t) = &self.turn {
 			t.cancel();
@@ -918,8 +1142,13 @@ impl AiPanel {
 				s.stopped = true;
 				s.took = Some(s.started.elapsed());
 			}
+			let doc = self.turn_doc.clone().unwrap_or_default();
+			self.outbox.extend(t.take_back_all().into_iter().map(|m| Outgoing::from_late(m, doc.clone(), true)));
+			self.outbox.sort_by_key(|m| m.id);
 		}
-		self.queued = None;
+		// One waiting for the model stays as well, with what was attached to it.
+		self.requeue_waiting();
+		self.hold_outbox();
 	}
 
 	// ── Pictures in the message ─────────────────────────────────────────
@@ -1068,6 +1297,11 @@ fn eta(secs: f64) -> String {
 	if s >= 3600 { format!("{}h {}m", s / 3600, s % 3600 / 60) } else if s >= 60 { format!("{}m", s / 60) } else { format!("{s}s") }
 }
 
+/// A local model that didn't load, as the chat says it (the last line of its log).
+fn model_failed(log: &str) -> String {
+	format!("The local model failed to start: {}", log.lines().last().unwrap_or(log))
+}
+
 fn visible_region(doc: &OpenDoc) -> Option<(f64, f64, f64, f64)> {
 	let pr = doc.page_rect();
 	let vis = pr.intersect(doc.canvas_rect);
@@ -1206,6 +1440,101 @@ mod tests {
 		assert_eq!(file_icon(Path::new("quote.pdf")), i::FILE_TEXT);
 		assert_eq!(file_icon(Path::new("photo.heic")), i::IMAGE);
 		assert_eq!(file_icon(Path::new("thing.bin")), i::FILE);
+	}
+
+	/// A panel on a local model that is still loading, and a drawing to write
+	/// on. The stand-in `llama-server` exits at once and nothing here polls it,
+	/// so the panel sees it as loading until a test says otherwise.
+	#[cfg(unix)]
+	fn loading_panel(tag: &str) -> Option<(AiPanel, OpenDoc, Settings)> {
+		let bin = ["/usr/bin/true", "/bin/true"].into_iter().find(|b| Path::new(b).is_file())?;
+		std::env::set_var("TAKEOFF_LLAMA_SERVER", bin);
+		let mut panel = AiPanel::new();
+		panel.installed = vec![InstalledModel { id: "loading-test".into(), label: "Loading test".into(), model_path: PathBuf::from("/nowhere/loading-test.gguf"), mmproj_path: None, size_bytes: 0, vision: true }];
+		let settings = Settings { model: "local:loading-test".into(), context_tokens: 4096, ai_workspace_on: false, ..Settings::default() };
+		// No such file: the turn that starts on it ends at once, which is all these tests need.
+		let pdf = std::env::temp_dir().join(format!("takeoff-ai-loading-{tag}-{}.pdf", std::process::id()));
+		let doc = OpenDoc::open(pdf, "tester", &egui::Context::default()).ok()?;
+		Some((panel, doc, settings))
+	}
+
+	/// A message sent while the local model loads waits with its own
+	/// attachments: what is written meanwhile neither takes them nor repeats them.
+	#[cfg(unix)]
+	#[test]
+	fn message_waiting_for_the_model_keeps_its_attachments() {
+		let Some((mut panel, doc, settings)) = loading_panel("attachments") else { return };
+		panel.attached_images.push(UserImage { path: PathBuf::from("/x/site.png"), name: "site.png".into() });
+		panel.attached.push(ViewAttachment { drawing: doc.path.clone(), page: 1, region: (0.1, 0.1, 0.5, 0.5) });
+		panel.attach_files(&[PathBuf::from("/x/prices.xlsx")]);
+		panel.send("What is in this photo?".into(), &doc, &settings);
+		assert!(panel.busy() && panel.turn.is_none(), "it waits for the model: {:?}", panel.live.error);
+		let waiting = panel.queued.clone().expect("the message waits as written");
+		assert_eq!(split_file_notes(&waiting.text), ("What is in this photo?".to_string(), vec![PathBuf::from("/x/prices.xlsx")]));
+		assert_eq!((waiting.images.len(), waiting.attachments.len()), (1, 1));
+		assert!(panel.attached_images.is_empty() && panel.attached.is_empty() && panel.attached_files.is_empty(), "the composer is empty: nothing left to send again");
+
+		// A follow-up written during the load goes out as written: no attachments.
+		panel.enqueue("and count the doors".into(), &doc, &settings);
+		assert_eq!(panel.queued.as_ref().map(|m| m.id), Some(waiting.id), "the first one still waits");
+		assert_eq!(panel.outbox.len(), 1);
+		assert_eq!(panel.outbox[0].text, "and count the doors");
+		assert!(panel.outbox[0].images.is_empty() && panel.outbox[0].attachments.is_empty());
+
+		// The model is ready: the first goes out with its attachments, the follow-up after it.
+		panel.server_state = ServerState::Ready;
+		panel.pump_waiting(Some(&doc), &settings);
+		assert!(panel.queued.is_none() && panel.turn.is_some(), "{:?}", panel.live.error);
+		assert_eq!(panel.live.asked, waiting.text);
+		assert_eq!((panel.live.asked_images.len(), panel.live.asked_attachments.len()), (1, 1));
+		panel.pump_outbox(Some(&doc), &settings);
+		assert!(panel.outbox.is_empty());
+		let late = panel.debug_read_late();
+		assert_eq!(late.len(), 1);
+		assert_eq!(late[0].text, "and count the doors");
+		assert!(late[0].images.is_empty() && late[0].attachments.is_empty());
+		panel.stop();
+	}
+
+	/// Stop while a message waits for the model keeps it, held; sent again it
+	/// queues for the model, and when the model fails to load the chat says so
+	/// and the queue is held (not "Queued" for ever).
+	#[cfg(unix)]
+	#[test]
+	fn queue_is_held_when_the_model_fails_to_load() {
+		let Some((mut panel, doc, settings)) = loading_panel("failed") else { return };
+		panel.attached_images.push(UserImage { path: PathBuf::from("/x/site.png"), name: "site.png".into() });
+		panel.send("first".into(), &doc, &settings);
+		assert!(panel.queued.is_some(), "{:?}", panel.live.error);
+		panel.stop();
+		assert!(!panel.busy() && panel.queued.is_none());
+		let rows = panel.queued_rows(&doc.path);
+		assert_eq!(rows.len(), 1);
+		assert!(rows[0].held && rows[0].text == "first");
+		assert_eq!(panel.outbox[0].images.len(), 1, "with its picture");
+		assert!(panel.attached_images.is_empty());
+
+		// Send on the held row: the model is still loading, so it is tried each frame.
+		let id = rows[0].id;
+		panel.release(id, &doc, &settings);
+		panel.pump_outbox(Some(&doc), &settings);
+		assert!(!panel.outbox[0].held && panel.turn.is_none() && panel.live.error.is_none());
+
+		// The model fails: held again, and the chat says why.
+		panel.server_state = ServerState::Failed("llama-server exited (1).\nerror: out of memory".into());
+		panel.pump_outbox(Some(&doc), &settings);
+		assert!(panel.outbox[0].held, "no longer shown as queued");
+		assert_eq!(panel.live.error.as_deref(), Some("The local model failed to start: error: out of memory"));
+
+		// The same for a message that was waiting for the model, behind the first.
+		panel.live.error = None;
+		panel.send("second".into(), &doc, &settings);
+		assert!(panel.queued.is_some());
+		panel.pump_waiting(Some(&doc), &settings);
+		assert!(panel.queued.is_none() && !panel.busy());
+		let rows = panel.queued_rows(&doc.path);
+		assert_eq!(rows.iter().map(|r| (r.text.as_str(), r.held)).collect::<Vec<_>>(), [("first", true), ("second", true)]);
+		assert_eq!(panel.live.error.as_deref(), Some("The local model failed to start: error: out of memory"));
 	}
 
 	/// A long user message must wrap inside the panel, and must not shift the

@@ -96,7 +96,10 @@ impl AiPanel {
 			return;
 		};
 		let session = self.session(&doc.path);
-		let transcript = session.lock().transcript();
+		let (transcript, compacted) = {
+			let s = session.lock();
+			(s.transcript(), s.compacted)
+		};
 		let avail = ui.available_height();
 		let composer_h = self.composer_h;
 		let mut jump: Option<ViewAttachment> = None;
@@ -109,7 +112,9 @@ impl AiPanel {
 			let sheet = |page: u32| Some(doc.page_label(page)).filter(|l| !l.starts_with("Page "));
 			let mut place: Option<Place> = None;
 			let mut run: Vec<StepRow> = Vec::new();
-			let upto = if self.turn.is_some() { self.live.transcript_len.min(transcript.len()) } else { transcript.len() };
+			// Compaction during the turn drops entries from the front: what was there
+			// when it began ends sooner now (else its own message would show twice).
+			let upto = if self.turn.is_some() { self.live.transcript_len.saturating_sub(compacted).min(transcript.len()) } else { transcript.len() };
 			for e in &transcript[..upto] {
 				if e.role == Role::Tool {
 					run.push(self.transcript_step(ui.ctx(), e));
@@ -126,7 +131,10 @@ impl AiPanel {
 			}
 			flush_steps(ui, p, &sheet, &mut run, &mut place);
 			if let Some(q) = &self.queued {
-				user_bubble(ui, p, q);
+				// As it will go out: its pictures and views are no longer in the composer.
+				user_bubble(ui, p, &q.text);
+				image_strip(ui, p, &q.images, &mut self.thumbs, false);
+				attachment_chips(ui, p, &q.attachments, &doc.path, &mut jump);
 				ui.horizontal(|ui| {
 					crate::widgets::loading_dots(ui, 4.5);
 					widgets::hint(ui, p, "Waiting for the model to load…");
@@ -153,6 +161,15 @@ impl AiPanel {
 							if !t.trim().is_empty() {
 								markdown(ui, p, t.trim());
 							}
+						}
+						LiveItem::User(m) => {
+							if !run.is_empty() {
+								step_group(ui, &mut StepsCx { p, sheet: &sheet, jump: &mut place }, ("live", tl, run[0].id.clone()), &run, false);
+								run.clear();
+							}
+							user_bubble(ui, p, &m.text);
+							image_strip(ui, p, &m.images, &mut self.thumbs, false);
+							attachment_chips(ui, p, &m.attachments, &doc.path, &mut jump);
 						}
 					}
 				}
@@ -187,6 +204,7 @@ impl AiPanel {
 		// Composer.
 		let composer_top = ui.cursor().top();
 		ui.add_space(4.0);
+		self.queue_rows(ui, doc, settings, p);
 		let sel = doc.selection.len();
 		// Wrapped, so a long sheet name can't push the panel wider than it is.
 		ui.horizontal_wrapped(|ui| {
@@ -293,20 +311,25 @@ impl AiPanel {
 					widgets::hint(ui, p, &format!("{}k tokens", (self.usage.0 + self.usage.1) / 1000));
 				}
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					let can = !self.input.trim().is_empty() || !self.attached_images.is_empty() || !self.attached_files.is_empty();
 					if self.busy() {
+						// Written while it works: queue it (Stop stays next to it).
+						if can {
+							let soon = self.turn.as_ref().is_some_and(|t| t.takes_late()) && self.turn_doc.as_ref() == Some(&doc.path);
+							let tip = if soon { "The AI reads it after its current step, without stopping. You can remove it until then." } else { "It goes out when the AI finishes this turn. You can remove it until then." };
+							let b = ui.add(egui::Button::new(RichText::new(format!("{}  Queue", i::SEND)).color(p.on_accent).font(theme::semibold(12.5))).fill(p.accent_fill).corner_radius(4)).on_hover_text(tip);
+							if b.clicked() || enter {
+								let text = self.take_input();
+								self.enqueue(text, doc, settings);
+							}
+						}
 						if widgets::secondary_button(ui, p, &format!("{}  Stop", i::SQUARE)).clicked() {
 							self.stop();
 						}
 					} else {
-						let can = !self.input.trim().is_empty() || !self.attached_images.is_empty() || !self.attached_files.is_empty();
 						let b = ui.add_enabled(can, egui::Button::new(RichText::new(format!("{}  Send", i::SEND)).color(p.on_accent).font(theme::semibold(12.5))).fill(p.accent_fill).corner_radius(4));
 						if (b.clicked() || enter) && can {
-							let mut text = std::mem::take(&mut self.input).trim().to_string();
-							if text.is_empty() && !self.attached_files.is_empty() {
-								text = "Have a look at the attached file.".to_string();
-							} else if text.is_empty() {
-								text = if self.attached_images.len() == 1 { "Have a look at the attached image." } else { "Have a look at the attached images." }.to_string();
-							}
+							let text = self.take_input();
 							self.auto_pick_model(settings);
 							if settings.model.is_empty() {
 								self.input = text;
@@ -330,6 +353,57 @@ impl AiPanel {
 			ui.ctx().request_repaint();
 		}
 		let _ = canvas;
+	}
+
+	/// The composer's words (or a stand-in when only files or pictures are attached); the box clears.
+	fn take_input(&mut self) -> String {
+		let text = std::mem::take(&mut self.input).trim().to_string();
+		if !text.is_empty() {
+			text
+		} else if !self.attached_files.is_empty() {
+			"Have a look at the attached file.".to_string()
+		} else if self.attached_images.len() == 1 {
+			"Have a look at the attached image.".to_string()
+		} else {
+			"Have a look at the attached images.".to_string()
+		}
+	}
+
+	/// Messages queued on this drawing, just above the composer: one row each, with ×.
+	fn queue_rows(&mut self, ui: &mut egui::Ui, doc: &OpenDoc, settings: &Settings, p: &Palette) {
+		let rows = self.queued_rows(&doc.path);
+		let mut remove = None;
+		let mut release = None;
+		for r in &rows {
+			let (words, files) = split_file_notes(&r.text);
+			let what = if words.trim().is_empty() { format!("{} file{}", files.len(), if files.len() == 1 { "" } else { "s" }) } else { short(&words, 120) };
+			// Held: the turn before it was stopped (or failed), so it waits for a click.
+			let label = format!("{}: {what}", if r.held { "Held, not sent" } else { "Queued" });
+			ui.horizontal(|ui| {
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					let x = ui.small_button(i::X).on_hover_text("Remove from the queue");
+					x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Remove queued message: {what}")));
+					if x.clicked() {
+						remove = Some(r.id);
+					}
+					if r.held {
+						let b = ui.small_button(format!("{} Send", i::SEND)).on_hover_text("Send it now (or as soon as the AI is free)");
+						b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Send queued message: {what}")));
+						if b.clicked() {
+							release = Some(r.id);
+						}
+					}
+					let icon = if r.held { i::CIRCLE_ALERT } else { i::LOADER };
+					ui.add(egui::Label::new(RichText::new(format!("{icon}  {label}")).size(12.0).color(p.text2)).truncate()).on_hover_text(words.trim());
+				});
+			});
+		}
+		if let Some(id) = remove {
+			self.unqueue(id);
+		}
+		if let Some(id) = release {
+			self.release(id, doc, settings);
+		}
 	}
 
 	pub(super) fn welcome(&mut self, ui: &mut egui::Ui, doc: &OpenDoc, settings: &Settings, p: &Palette) {

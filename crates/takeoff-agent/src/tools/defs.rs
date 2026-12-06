@@ -186,7 +186,7 @@ pub fn definitions() -> Vec<ToolDef> {
 			"page": {"type": "integer"}, "replace": {"type": "boolean"}, "hidden_layers": layers()}), &[]),
 		def(
 			"detect",
-			"Sweep for one symbol (or up to 8 at once via targets) across a page or region: the area is tiled at working resolution, each tile is read by the vision model, finds are deduplicated and saved as PENDING marks. Re-sweeping is safe (existing marks are skipped). Best with a legend sample (legend_view + legend_box); otherwise describe the symbol. Scope with page + region, or view (+ box).",
+			"Sweep for one symbol (or up to 8 at once via targets) across a page or region: the area is tiled at working resolution, each tile is read by the vision model, finds are deduplicated and saved as PENDING marks. An item NAMED as a plain door (\"Door\", \"Single door\", \"Double door\"; not a door part, device or sliding/overhead kind) on a vector drawing with no hidden layers is read from the line work instead: each quarter arc + leaf, boxed on the swing, no model call; \"single\" or \"double\" in the name takes one-leaf or two-leaf doors only. Door items the line work cannot tell apart in one call (interior/exterior, or \"Door\" beside \"Single door\") go to the model. The result says which door widths were searched. Re-sweeping is safe (existing marks are skipped). Best with a legend sample (legend_view + legend_box); otherwise describe the symbol. Scope with page + region, or view (+ box).",
 			json!({
 				"category": {"type": "string"}, "symbol_hint": {"type": "string"},
 				"targets": {"type": "array", "items": {"type": "object", "properties": {"category": {"type": "string"}, "hint": {"type": "string"}}, "required": ["category", "hint"]}},

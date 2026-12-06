@@ -162,6 +162,10 @@ pub struct ChatSession {
 	/// through a subscription channel.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub external: Option<ExternalThread>,
+	/// Transcript entries compaction has dropped from the front so far (this
+	/// run only), so a chat drawing a running turn can tell old from new.
+	#[serde(skip)]
+	pub compacted: usize,
 }
 
 /// A conversation held by an outside agent CLI, resumed by id.
@@ -179,6 +183,22 @@ impl ChatSession {
 
 	pub fn clear(&mut self) {
 		*self = Self::default();
+	}
+
+	/// Drop the oldest `n` messages, summed up in `summary` (compaction).
+	pub fn compact(&mut self, n: usize, summary: String) {
+		let n = n.min(self.messages.len());
+		let before = self.transcript().len();
+		self.messages.drain(..n);
+		self.compacted += before - self.transcript().len();
+		self.summary = Some(summary);
+		self.prompt_tokens = 0;
+	}
+
+	/// Where the transcript ends now, counted from the conversation's start
+	/// (compacted entries included), so it stays valid while compaction runs.
+	pub fn transcript_mark(&self) -> usize {
+		self.compacted + self.transcript().len()
 	}
 
 	pub fn transcript(&self) -> Vec<TranscriptEntry> {
@@ -361,6 +381,20 @@ mod tests {
 
 	fn img(c: &str) -> ToolImage {
 		ToolImage { png: Arc::new(vec![1, 2, 3]), width: 10, height: 10, caption: c.into() }
+	}
+
+	#[test]
+	fn compaction_keeps_the_transcript_mark() {
+		let mut s = ChatSession::new();
+		let user = |t: &str| Msg::User { text: t.into(), context: None, attachments: vec![], images: vec![] };
+		s.messages.push(user("old"));
+		s.messages.push(Msg::Assistant { text: "done".into(), reasoning: String::new(), tool_calls: vec![] });
+		let mark = s.transcript_mark();
+		s.messages.push(user("new"));
+		s.compact(2, "summary".into());
+		assert_eq!(s.compacted, 2);
+		assert_eq!(s.transcript_mark(), mark + 1, "only the new message came after the mark");
+		assert_eq!(s.transcript().len(), 1);
 	}
 
 	#[test]

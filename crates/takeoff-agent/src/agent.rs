@@ -15,7 +15,7 @@ use crate::llm::{self, Delta};
 use crate::prompt::{system_prompt, SUMMARY_PROMPT};
 use crate::session::{estimate_tokens, ChatSession, Msg, ToolImage};
 use crate::tools::{self, openai_tools, ToolCtx};
-use crate::{AgentContext, AgentEvent, TurnHandle};
+use crate::{AgentContext, AgentEvent, Inbox, LateMessage, TurnHandle};
 
 pub const MAX_STEPS: u32 = 200;
 /// A tool's result when the estimator pressed Stop while it ran.
@@ -26,14 +26,56 @@ pub fn start_turn(session: Arc<Mutex<ChatSession>>, ctx: AgentContext, user_text
 	let (tx, rx) = unbounded();
 	let cancel = Arc::new(AtomicBool::new(false));
 	let c2 = cancel.clone();
+	let inbox = Inbox::default();
+	let i2 = inbox.clone();
 	std::thread::Builder::new()
 		.name("takeoff-agent".into())
 		.spawn(move || {
-			let steps = run(&session, ctx, user_text, &tx, &c2);
+			let steps = run(&session, ctx, user_text, &tx, &c2, &i2);
 			let _ = tx.send(AgentEvent::Done { steps });
 		})
 		.expect("spawn agent thread");
-	TurnHandle { events: rx, cancel }
+	TurnHandle::new(rx, cancel, Some(inbox))
+}
+
+/// Where the main agent picks up messages the estimator sends while it works.
+struct Late<'a> {
+	inbox: &'a Inbox,
+	/// The chat's own drawing (the agent may have switched to another one).
+	doc: Arc<Mutex<takeoff_core::Document>>,
+	pdf: &'a std::path::Path,
+	others: Vec<String>,
+}
+
+/// Messages sent while this step ran join the conversation after its tool
+/// results (assistant tool calls → results → user), so the model reads them
+/// before it answers again.
+fn read_late(session: &Arc<Mutex<ChatSession>>, tctx: &mut ToolCtx, late: &Late, vision: bool, tx: &Sender<AgentEvent>, cancel: &Arc<AtomicBool>) {
+	let msgs: Vec<LateMessage> = {
+		let mut q = late.inbox.lock();
+		if cancel.load(Ordering::Relaxed) {
+			return;
+		}
+		std::mem::take(&mut *q)
+	};
+	if msgs.is_empty() {
+		return;
+	}
+	let home = tctx.drawing.path() == late.pdf;
+	let own = if home { None } else { takeoff_pdf::Drawing::open(late.pdf).ok() };
+	for m in msgs {
+		let mut line = match own.as_ref().or(home.then_some(&tctx.drawing)) {
+			Some(d) => viewer_line(&late.doc, d, m.current_page, m.visible_region, &m.selected_ids, &late.others),
+			None => format!("[Viewer: page {}]", m.current_page),
+		};
+		line += &crate::session::attachments_note(&m.attachments, late.pdf);
+		line += &crate::session::images_note(&m.images, vision, false);
+		if home {
+			tctx.current_page = m.current_page;
+		}
+		session.lock().messages.push(Msg::User { text: m.text.clone(), context: Some(line), attachments: m.attachments.clone(), images: m.images.clone() });
+		let _ = tx.send(AgentEvent::Late(m));
+	}
 }
 
 fn context_line(ctx: &AgentContext, drawing: &takeoff_pdf::Drawing) -> String {
@@ -87,7 +129,7 @@ pub(crate) fn thumb(png: &[u8]) -> Option<(image::RgbaImage, Vec<u8>)> {
 	Some((small, out))
 }
 
-fn run(session: &Arc<Mutex<ChatSession>>, ctx: AgentContext, user_text: String, tx: &Sender<AgentEvent>, cancel: &Arc<AtomicBool>) -> u32 {
+fn run(session: &Arc<Mutex<ChatSession>>, ctx: AgentContext, user_text: String, tx: &Sender<AgentEvent>, cancel: &Arc<AtomicBool>, inbox: &Inbox) -> u32 {
 	let drawing = match takeoff_pdf::Drawing::open(&ctx.pdf_path) {
 		Ok(d) => d,
 		Err(e) => {
@@ -114,7 +156,9 @@ fn run(session: &Arc<Mutex<ChatSession>>, ctx: AgentContext, user_text: String, 
 	let mut tool_defs = openai_tools(tctx.workspace.is_some());
 	tool_defs.push(delegate_def());
 	let env = DelegateEnv { doc: ctx.doc.clone(), pdf: ctx.pdf_path.clone(), workspace: ctx.workspace.clone(), provider: provider.clone(), current_page: ctx.current_page };
-	let steps = run_loop(session, &mut tctx, &system, &provider, &tool_defs, tx, cancel, MAX_STEPS, Some(&env));
+	let others = ctx.others.iter().filter_map(|o| o.path.file_name()).map(|f| f.to_string_lossy().into_owned()).collect();
+	let late = Late { inbox, doc: ctx.doc.clone(), pdf: &ctx.pdf_path, others };
+	let steps = run_loop(session, &mut tctx, &system, &provider, &tool_defs, tx, cancel, MAX_STEPS, Some(&env), Some(&late));
 	if steps >= MAX_STEPS {
 		let _ = tx.send(AgentEvent::Error(format!("Stopped after {MAX_STEPS} steps. Say \"continue\" to carry on.")));
 	}
@@ -217,7 +261,7 @@ fn run_subagent(env: &DelegateEnv, file: &str, brief: &str, tx: &Sender<AgentEve
 	let line = viewer_line(&env.doc, &tctx.drawing, env.current_page, None, &[], &[]);
 	session.lock().messages.push(Msg::User { text: brief.to_string(), context: Some(line), attachments: vec![], images: vec![] });
 	let tool_defs = openai_tools(tctx.workspace.is_some());
-	let steps = run_loop(&session, &mut tctx, &system, &env.provider, &tool_defs, tx, cancel, SUB_STEPS, None);
+	let steps = run_loop(&session, &mut tctx, &system, &env.provider, &tool_defs, tx, cancel, SUB_STEPS, None, None);
 	let s = session.lock();
 	let last = s.messages.iter().rev().find_map(|m| match m {
 		Msg::Assistant { text, .. } if !text.trim().is_empty() => Some(text.trim().to_string()),
@@ -235,9 +279,10 @@ fn run_subagent(env: &DelegateEnv, file: &str, brief: &str, tx: &Sender<AgentEve
 	Ok(report)
 }
 
-/// Stream, run the tools asked for, repeat. `env`: this agent may delegate.
+/// Stream, run the tools asked for, repeat. `env`: this agent may delegate;
+/// `late`: it reads messages sent while it works.
 #[allow(clippy::too_many_arguments)]
-fn run_loop(session: &Arc<Mutex<ChatSession>>, tctx: &mut ToolCtx, system: &str, provider: &crate::ProviderConfig, tool_defs: &[Value], tx: &Sender<AgentEvent>, cancel: &Arc<AtomicBool>, max_steps: u32, env: Option<&DelegateEnv>) -> u32 {
+fn run_loop(session: &Arc<Mutex<ChatSession>>, tctx: &mut ToolCtx, system: &str, provider: &crate::ProviderConfig, tool_defs: &[Value], tx: &Sender<AgentEvent>, cancel: &Arc<AtomicBool>, max_steps: u32, env: Option<&DelegateEnv>, late: Option<&Late>) -> u32 {
 	let mut steps = 0;
 	let mut failures_in_a_row = 0;
 	// Compaction and other model calls on this thread stop with the turn.
@@ -348,6 +393,12 @@ fn run_loop(session: &Arc<Mutex<ChatSession>>, tctx: &mut ToolCtx, system: &str,
 				thumb: first_thumb.map(|t| Arc::new(t.1)),
 			});
 		}
+		// Every call has its result: a safe point for what the estimator just said.
+		// Not after the last step allowed: no model call follows to answer it, so
+		// it stays unread and the app gets it back.
+		if let Some(late) = late.filter(|_| steps < max_steps) {
+			read_late(session, tctx, late, provider.vision, tx, cancel);
+		}
 	}
 	steps
 }
@@ -407,11 +458,7 @@ fn compact_if_needed(session: &Arc<Mutex<ChatSession>>, system: &str, p: &crate:
 		Ok((t, _, _)) if !t.trim().is_empty() => t,
 		_ => format!("(Earlier turns were dropped to fit the model's context. {} messages removed.)", old.len()),
 	};
-	let mut s = session.lock();
-	let n = keep_from.min(s.messages.len());
-	s.messages.drain(..n);
-	s.summary = Some(summary);
-	s.prompt_tokens = 0;
+	session.lock().compact(keep_from, summary);
 	let _ = tx.send(AgentEvent::TextDelta(String::new()));
 }
 

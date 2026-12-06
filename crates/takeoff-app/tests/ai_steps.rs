@@ -665,3 +665,459 @@ fn stop_shows_at_once() {
     session.lock().clear();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Compaction mid-turn (a long chat on a model with a small window) drops
+/// the oldest messages: the message being answered still shows once, not
+/// once from the saved chat and once from the running turn.
+#[test]
+fn asked_once_after_compaction() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ai-compact-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("Doors.pdf");
+    make_pdf(&pdf, &["A-101", "A-102"]);
+    let mut h = harness();
+    pump(&mut h, 2);
+    let ctx = h.ctx.clone();
+    app(&mut h).open(pdf.clone(), &ctx);
+    let t = Instant::now();
+    while !app(&mut h).debug_doc().is_some_and(|d| d.loaded)
+        && t.elapsed() < Duration::from_secs(20)
+    {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let path = app(&mut h).debug_doc().unwrap().path.clone();
+    let session = app(&mut h).debug_session(&path);
+    {
+        let mut s = session.lock();
+        s.clear();
+        for (q, a) in [("Count the windows", "12 windows."), ("Now the sinks", "4 sinks.")] {
+            s.messages.push(Msg::User {
+                text: q.into(),
+                context: None,
+                attachments: vec![],
+                images: vec![],
+            });
+            s.messages.push(Msg::Assistant {
+                text: a.into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+            });
+        }
+    }
+    app(&mut h).debug_left_tab(2);
+    app(&mut h).debug_right_tab(2);
+    pump(&mut h, 2);
+
+    let asked = "check here, the doors are not marked";
+    let tx = app(&mut h).debug_ai_turn(&path, asked);
+    // The agent saves the message, then compacts the older turns away.
+    session.lock().messages.push(Msg::User {
+        text: asked.into(),
+        context: None,
+        attachments: vec![],
+        images: vec![],
+    });
+    pump(&mut h, 6);
+    let shown = |h: &H| h.query_all_by_label_contains(asked).count();
+    assert_eq!(shown(&h), 1, "the message shows once while the turn runs");
+    session.lock().compact(4, "Counted 12 windows and 4 sinks.".into());
+    tx.send(AgentEvent::TextDelta(String::new())).unwrap();
+    pump(&mut h, 6);
+    snap(&mut h, "11-compacted");
+    assert_eq!(shown(&h), 1, "still once after compaction");
+    assert!(!has(&h, "Count the windows"), "the compacted turns are gone");
+
+    tx.send(AgentEvent::Done { steps: 1 }).unwrap();
+    pump(&mut h, 6);
+    assert_eq!(shown(&h), 1, "once after the turn ends");
+
+    session.lock().clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A small OpenAI-compatible model: keeps every chat request and answers
+/// each with a short streamed "Done." (no tools).
+fn model_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { break };
+            let kept = kept.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                };
+                kept.lock().unwrap().push(body);
+                let reply = format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices": [{"delta": {"content": "Done."}}]}),
+                    json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                );
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes());
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// The app on a custom endpoint at `port`, with `pdf` open in the AI tab.
+fn queue_setup(port: u16, pdf: &std::path::Path) -> (H, std::path::PathBuf) {
+    let mut s = Settings::default();
+    s.theme = ThemeChoice::Dark;
+    s.markups_list = false;
+    s.model = "custom".into();
+    s.custom_base_url = format!("http://127.0.0.1:{port}/v1");
+    s.custom_model = "test-model".into();
+    s.ai_workspace_on = false;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1440.0, 900.0))
+        .with_pixels_per_point(1.0)
+        .with_step_dt(1.0 / 60.0)
+        .wgpu()
+        .build_ui_state(
+            move |ui, state: &mut Option<TakeoffApp>| {
+                let Some(app) = state.as_mut() else {
+                    *state = Some(TakeoffApp::new(ui.ctx(), s.clone()));
+                    return;
+                };
+                app.frame(ui);
+            },
+            None,
+        );
+    pump(&mut h, 2);
+    let ctx = h.ctx.clone();
+    app(&mut h).open(pdf.to_path_buf(), &ctx);
+    let t = Instant::now();
+    while !app(&mut h).debug_doc().is_some_and(|d| d.loaded)
+        && t.elapsed() < Duration::from_secs(20)
+    {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let path = app(&mut h).debug_doc().unwrap().path.clone();
+    app(&mut h).debug_session(&path).lock().clear();
+    app(&mut h).debug_left_tab(2);
+    app(&mut h).debug_right_tab(2);
+    pump(&mut h, 2);
+    (h, path)
+}
+
+/// Type into the AI composer (its message box is the panel's multiline field).
+fn type_message(h: &mut H, text: &str) {
+    let pos = h
+        .query_all_by_role(egui::accesskit::Role::MultilineTextInput)
+        .last()
+        .expect("the composer's message box")
+        .rect()
+        .center();
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    h.event(egui::Event::Text(text.into()));
+    pump(h, 2);
+}
+
+fn press_enter(h: &mut H) {
+    for pressed in [true, false] {
+        h.event(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    pump(h, 3);
+}
+
+/// The Queue button (not a "Queued: …" row).
+fn click_queue(h: &mut H) {
+    // The button's label: the send icon, then the word.
+    let pos = h
+        .query_by_label("\u{e155}  Queue")
+        .expect("Queue shows while the AI works")
+        .rect()
+        .center();
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    }
+    pump(h, 3);
+}
+
+fn user_texts(session: &parking_lot::Mutex<takeoff_agent::ChatSession>) -> Vec<String> {
+    session
+        .lock()
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Msg::User { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn wait_idle(h: &mut H) {
+    let t = Instant::now();
+    while app(h).debug_ai_busy() && t.elapsed() < Duration::from_secs(20) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!app(h).debug_ai_busy(), "the turn ended");
+    pump(h, 4);
+}
+
+/// A message written while the AI works is queued (Enter or Queue), shows
+/// above the composer, and goes out as its own turn when the running one
+/// ends without reading it (a CLI channel never reads mid-turn).
+#[test]
+fn queued_message_goes_out_after_the_turn() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ai-queue-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("Doors.pdf");
+    make_pdf(&pdf, &["A-101", "A-107"]);
+    let (port, requests) = model_server();
+    let (mut h, path) = queue_setup(port, &pdf);
+    let session = app(&mut h).debug_session(&path);
+
+    let asked = "Mark the doors on A-107";
+    let tx = app(&mut h).debug_ai_turn(&path, asked);
+    session.lock().messages.push(Msg::User {
+        text: asked.into(),
+        context: None,
+        attachments: vec![],
+        images: vec![],
+    });
+    pump(&mut h, 4);
+    assert!(has(&h, "Stop"));
+    let late = "number 10 is also in wrong place";
+    type_message(&mut h, late);
+    press_enter(&mut h);
+    snap(&mut h, "12-queued");
+    assert!(has(&h, &format!("Queued: {late}")), "the queued row shows");
+    assert!(has(&h, "Stop"), "Stop stays while it works");
+    assert!(app(&mut h).debug_ai_busy());
+    assert_eq!(h.query_all_by_label(late).count(), 0, "not in the chat yet");
+    let composer = h
+        .query_all_by_role(egui::accesskit::Role::MultilineTextInput)
+        .last()
+        .unwrap()
+        .value()
+        .unwrap_or_default();
+    assert!(composer.is_empty(), "the box cleared: {composer:?}");
+
+    // The turn ends without reading it: it starts a turn of its own.
+    tx.send(AgentEvent::TextDelta("Marked 9 doors.".into())).unwrap();
+    tx.send(AgentEvent::Done { steps: 1 }).unwrap();
+    pump(&mut h, 3);
+    assert!(app(&mut h).debug_ai_busy(), "the queued message went out at once");
+    assert!(!has(&h, "Queued: "), "the row is gone");
+    wait_idle(&mut h);
+    snap(&mut h, "13-queued-sent");
+    assert_eq!(user_texts(&session), vec![asked.to_string(), late.to_string()]);
+    let reqs = requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1, "one model call for the queued turn");
+    let sent = serde_json::to_string(&reqs[0]["messages"]).unwrap();
+    assert_eq!(sent.matches(late).count(), 1, "the model got it once");
+    assert_eq!(h.query_all_by_label_contains(late).count(), 1, "the chat shows it once");
+    assert!(has(&h, "Done."));
+
+    session.lock().clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// × takes a queued message back; Stop holds the rest (nothing goes out on
+/// its own) until the estimator sends it.
+#[test]
+fn queued_messages_can_be_removed_and_stop_holds_them() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ai-queue-stop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("Doors.pdf");
+    make_pdf(&pdf, &["A-101", "A-107"]);
+    let (port, requests) = model_server();
+    let (mut h, path) = queue_setup(port, &pdf);
+    let session = app(&mut h).debug_session(&path);
+
+    let tx = app(&mut h).debug_ai_turn(&path, "Mark the doors");
+    pump(&mut h, 4);
+    type_message(&mut h, "first thought");
+    click_queue(&mut h);
+    type_message(&mut h, "second thought");
+    press_enter(&mut h);
+    assert_in_order(&h, &["Queued: first thought", "Queued: second thought"]);
+    assert!(click(&mut h, "Remove queued message: first thought"));
+    assert!(!has(&h, "first thought"), "removed");
+    assert!(has(&h, "Queued: second thought"));
+
+    assert!(click(&mut h, "Stop"));
+    assert!(
+        has(&h, "Held, not sent: second thought"),
+        "Stop keeps it, held"
+    );
+    tx.send(AgentEvent::Done { steps: 1 }).unwrap();
+    pump(&mut h, 6);
+    assert!(!app(&mut h).debug_ai_busy(), "nothing went out after Stop");
+    assert!(has(&h, "Held, not sent: second thought"));
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(user_texts(&session).is_empty());
+
+    // Send on the held row: it goes now.
+    assert!(click(&mut h, "Send queued message: second thought"));
+    assert!(!has(&h, "Held, not sent"));
+    wait_idle(&mut h);
+    assert_eq!(user_texts(&session), vec!["second thought".to_string()]);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    session.lock().clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Send on a held message right after Stop, while the stopped turn is still
+/// winding down: the click waits for that turn to end, then the message goes.
+#[test]
+fn held_message_sent_while_the_stopped_turn_winds_down() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ai-queue-wind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("Doors.pdf");
+    make_pdf(&pdf, &["A-101", "A-107"]);
+    let (port, requests) = model_server();
+    let (mut h, path) = queue_setup(port, &pdf);
+    let session = app(&mut h).debug_session(&path);
+
+    let tx = app(&mut h).debug_ai_turn(&path, "Mark the doors");
+    pump(&mut h, 4);
+    type_message(&mut h, "second thought");
+    press_enter(&mut h);
+    assert!(click(&mut h, "Stop"));
+    assert!(has(&h, "Held, not sent: second thought"));
+
+    // The stopped turn has not ended (no Done from it yet): Send still works.
+    assert!(click(&mut h, "Send queued message: second thought"));
+    assert!(!has(&h, "Held, not sent"), "it went out");
+    wait_idle(&mut h);
+    assert_eq!(user_texts(&session), vec!["second thought".to_string()]);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    drop(tx);
+
+    session.lock().clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The built-in agent reads a queued message between steps: the chat shows
+/// it once, after the steps it followed, while running and after.
+#[test]
+fn queued_message_read_mid_turn_shows_once_in_place() {
+    let dir = std::env::temp_dir().join(format!("takeoff-ai-queue-mid-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("Doors.pdf");
+    make_pdf(&pdf, &["A-101", "A-107"]);
+    let (port, requests) = model_server();
+    let (mut h, path) = queue_setup(port, &pdf);
+    let session = app(&mut h).debug_session(&path);
+
+    let asked = "Mark the doors on A-107";
+    let tx = app(&mut h).debug_ai_turn(&path, asked);
+    tx.send(AgentEvent::ToolStarted {
+        call_id: "q1".into(),
+        name: "get_drawing".into(),
+        args: json!({}),
+    })
+    .unwrap();
+    pump(&mut h, 4);
+    let late = "number 10 is also in wrong place";
+    type_message(&mut h, late);
+    press_enter(&mut h);
+    assert!(has(&h, &format!("Queued: {late}")));
+
+    // The agent finishes the step, then reads the message.
+    let read = app(&mut h).debug_ai_read_late();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].text, late);
+    {
+        let mut s = session.lock();
+        s.messages.push(Msg::User {
+            text: asked.into(),
+            context: None,
+            attachments: vec![],
+            images: vec![],
+        });
+        s.messages.push(Msg::Assistant {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![call("q1", "get_drawing", json!({}))],
+        });
+        s.messages.push(tool("q1", "get_drawing", true, "2 pages", None));
+        s.messages.push(Msg::User {
+            text: late.into(),
+            context: None,
+            attachments: vec![],
+            images: vec![],
+        });
+    }
+    tx.send(AgentEvent::ToolFinished {
+        call_id: "q1".into(),
+        name: "get_drawing".into(),
+        ok: true,
+        summary: "2 pages".into(),
+        image: None,
+    })
+    .unwrap();
+    tx.send(AgentEvent::Late(read[0].clone())).unwrap();
+    tx.send(AgentEvent::TextDelta("Moving number 10.".into()))
+        .unwrap();
+    pump(&mut h, 6);
+    snap(&mut h, "14-read-mid-turn");
+    assert!(!has(&h, "Queued: "), "the row is gone once read");
+    assert_eq!(h.query_all_by_label_contains(late).count(), 1);
+    assert_in_order(&h, &[asked, "drawing's overview", late, "Moving number 10."]);
+
+    session.lock().messages.push(Msg::Assistant {
+        text: "Moving number 10.".into(),
+        reasoning: String::new(),
+        tool_calls: vec![],
+    });
+    tx.send(AgentEvent::Done { steps: 2 }).unwrap();
+    pump(&mut h, 6);
+    assert!(!app(&mut h).debug_ai_busy(), "nothing left to send");
+    assert!(requests.lock().unwrap().is_empty());
+    assert_eq!(h.query_all_by_label_contains(late).count(), 1);
+    assert_in_order(&h, &[asked, "drawing's overview", late, "Moving number 10."]);
+
+    session.lock().clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -434,6 +434,11 @@ impl TakeoffApp {
 	}
 
 	#[doc(hidden)]
+	pub fn debug_ai_read_late(&mut self) -> Vec<takeoff_agent::LateMessage> {
+		self.ai.debug_read_late()
+	}
+
+	#[doc(hidden)]
 	pub fn debug_attach_images(&mut self, paths: &[PathBuf]) {
 		self.ai.attach_image_files(paths);
 	}

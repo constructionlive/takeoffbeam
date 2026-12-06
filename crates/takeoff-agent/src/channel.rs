@@ -788,7 +788,8 @@ pub fn start_turn(host: &ToolHost, session: Arc<Mutex<ChatSession>>, turn: Chann
 			let _ = tx.send(AgentEvent::Done { steps });
 		})
 		.expect("spawn channel thread");
-	TurnHandle { events: rx, cancel }
+	// The CLI runs the conversation: nothing can join it mid-turn.
+	TurnHandle::new(rx, cancel, None)
 }
 
 fn channel_note(channel: Channel, sweeps: bool, workspace: bool) -> String {

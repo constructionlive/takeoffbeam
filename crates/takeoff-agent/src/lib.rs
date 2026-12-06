@@ -71,27 +71,85 @@ pub enum AgentEvent {
 	DocChanged,
 	Usage { prompt_tokens: u64, completion_tokens: u64 },
 	Error(String),
+	/// The agent read a message sent while it worked ([`TurnHandle::send_late`]):
+	/// it is in the session now, after the steps so far.
+	Late(LateMessage),
 	Done { steps: u32 },
 }
+
+/// A message the estimator sent while the turn was running. The built-in
+/// agent reads it once the current step's tool results are in, before it
+/// asks the model again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LateMessage {
+	/// The app's own id for it (to take it back).
+	pub id: u64,
+	pub text: String,
+	/// What the estimator was looking at when they wrote it.
+	pub current_page: u32,
+	pub visible_region: Option<(f64, f64, f64, f64)>,
+	pub selected_ids: Vec<String>,
+	pub attachments: Vec<ViewAttachment>,
+	pub images: Vec<UserImage>,
+}
+
+/// Messages waiting for the agent to read them between steps.
+pub(crate) type Inbox = Arc<Mutex<Vec<LateMessage>>>;
 
 pub struct TurnHandle {
 	pub events: crossbeam_channel::Receiver<AgentEvent>,
 	cancel: Arc<AtomicBool>,
+	/// None: this turn can't read messages while it runs (a CLI channel).
+	inbox: Option<Inbox>,
 }
 
 impl TurnHandle {
 	/// Stop after the current chunk / tool; the session stays consistent.
 	pub fn cancel(&self) {
+		// Under the inbox's lock: once stopped, the agent reads no more messages.
+		let _inbox = self.inbox.as_ref().map(|i| i.lock());
 		self.cancel.store(true, Ordering::Relaxed);
 	}
 	pub fn is_cancelled(&self) -> bool {
 		self.cancel.load(Ordering::Relaxed)
 	}
-	/// A turn fed by hand (tests): send its events on the returned sender.
+	/// The agent can still read a message sent now, before its next model call.
+	pub fn takes_late(&self) -> bool {
+		self.inbox.is_some() && !self.is_cancelled()
+	}
+	/// Hand the running agent a message; it comes back when the turn can't take it.
+	pub fn send_late(&self, m: LateMessage) -> Result<(), Box<LateMessage>> {
+		let Some(inbox) = &self.inbox else { return Err(Box::new(m)) };
+		let mut q = inbox.lock();
+		if self.is_cancelled() {
+			return Err(Box::new(m));
+		}
+		q.push(m);
+		Ok(())
+	}
+	/// Sent but not read yet, oldest first.
+	pub fn late_unread(&self) -> Vec<LateMessage> {
+		self.inbox.as_ref().map(|i| i.lock().clone()).unwrap_or_default()
+	}
+	/// Take a message back before the agent reads it (None: it already has).
+	pub fn take_back(&self, id: u64) -> Option<LateMessage> {
+		let mut q = self.inbox.as_ref()?.lock();
+		let k = q.iter().position(|m| m.id == id)?;
+		Some(q.remove(k))
+	}
+	/// Take back everything not read yet (the turn ended or was stopped).
+	pub fn take_back_all(&self) -> Vec<LateMessage> {
+		self.inbox.as_ref().map(|i| std::mem::take(&mut *i.lock())).unwrap_or_default()
+	}
+	pub(crate) fn new(events: crossbeam_channel::Receiver<AgentEvent>, cancel: Arc<AtomicBool>, inbox: Option<Inbox>) -> Self {
+		Self { events, cancel, inbox }
+	}
+	/// A turn fed by hand (tests): send its events on the returned sender. It
+	/// takes late messages like the built-in agent; read them with [`Self::take_back_all`].
 	#[doc(hidden)]
 	pub fn debug() -> (crossbeam_channel::Sender<AgentEvent>, Self) {
 		let (tx, rx) = crossbeam_channel::unbounded();
-		(tx, Self { events: rx, cancel: Arc::default() })
+		(tx, Self { events: rx, cancel: Arc::default(), inbox: Some(Inbox::default()) })
 	}
 }
 

@@ -5,6 +5,7 @@
 //! that takes page fractions, and only to say where to look.
 
 mod defs;
+pub mod doors;
 mod estimate;
 mod files;
 mod items;

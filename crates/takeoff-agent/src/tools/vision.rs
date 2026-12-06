@@ -15,10 +15,11 @@ use image::RgbaImage;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use takeoff_core::coords::{extract_array, image_fit, safe_max_edge, Dialect};
-use takeoff_core::geometry::{iou, point_distance_px};
+use takeoff_core::geometry::{iou, point_distance_px, scale_units_per_px};
 use takeoff_core::*;
 use takeoff_pdf::FracRect;
 
+use super::doors;
 use super::items::{ai_meta, is_duplicate, resolve_category};
 use super::render::{evidence, render_view, RegionArg, RenderSpec};
 use super::{view_box_to_page, ToolCtx, ToolOutput};
@@ -193,10 +194,193 @@ struct Det {
 	b: (f64, f64, f64, f64),
 	edge: bool,
 	note: Option<String>,
+	/// Read from the line work (a door swing), not a model's box.
+	exact: bool,
+}
+
+/// Which swing doors an item asks for, going by its name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DoorKind {
+	Any,
+	/// One leaf.
+	Single,
+	/// Two leaves in one opening.
+	Double,
+}
+
+/// Words in an item's name that make it something other than a door drawn
+/// with a swing: another kind of door, or a part or device on or by a door.
+const NOT_A_SWING_DOOR: &[&str] = &[
+	"overhead", "sliding", "slider", "slide", "rolling", "roll", "rollup", "coiling", "pocket", "bifold", "fold", "folding", "accordion", "revolving", "sectional", "garage", "barn", "shutter", "grille", "gate", "hatch", "access", "cabinet", "elevator", "acting",
+	"tag", "number", "schedule", "hardware", "frame", "bell", "holder", "contact", "closer", "operator", "strike", "stop", "handle", "lock", "hinge", "sill", "threshold", "sign", "signage", "valve", "unit", "switch", "sensor", "reader", "louver", "louvre", "plate", "seal", "sweep", "gasket", "knob", "pull", "viewer",
+];
+
+/// Whether an item is a door drawn with a swing, and which doors it asks for.
+/// Decided from the item's NAME alone, on whole words: a hint also describes
+/// what is around the symbol ("exit sign above doors"), and "outdoor unit",
+/// "door closer" or "overhead door" are not swing doors.
+pub fn swing_door(name: &str) -> Option<DoorKind> {
+	let lower = name.to_lowercase();
+	let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+	// The word itself or its plural.
+	let is = |w: &str, k: &str| w == k || w.strip_suffix('s') == Some(k) || w.strip_suffix("es") == Some(k);
+	let has = |ks: &[&str]| words.iter().any(|w| ks.iter().any(|k| is(w, k)));
+	if !has(&["door"]) || has(NOT_A_SWING_DOOR) {
+		return None;
+	}
+	Some(match (has(&["single", "sgl"]), has(&["double", "dbl", "pair", "paired"])) {
+		(true, false) => DoorKind::Single,
+		(false, true) => DoorKind::Double,
+		_ => DoorKind::Any,
+	})
+}
+
+/// Door items that are drawn as swings (not overhead, sliding, tags, closers…).
+pub fn is_swing_door(name: &str) -> bool {
+	swing_door(name).is_some()
+}
+
+/// Each door to the target that asks for it (`kinds[i]`: target `i`'s door
+/// kind, None = not a door target), as indices into `found`. None when a door
+/// would go to two targets: the line work cannot tell those apart.
+fn share_doors(kinds: &[Option<DoorKind>], found: &[doors::Door]) -> Option<Vec<Option<Vec<usize>>>> {
+	let mut times = vec![0; found.len()];
+	let shares: Vec<Option<Vec<usize>>> = kinds
+		.iter()
+		.map(|k| {
+			let k = (*k)?;
+			let mine: Vec<usize> = (0..found.len()).filter(|&d| k == DoorKind::Any || (k == DoorKind::Double) == (found[d].leaves == 2)).collect();
+			mine.iter().for_each(|&d| times[d] += 1);
+			Some(mine)
+		})
+		.collect();
+	times.iter().all(|n| *n <= 1).then_some(shares)
+}
+
+const PT_PER_M: f64 = 72.0 / 0.0254;
+/// Door leaf widths looked for, metres.
+const LEAF_M: (f64, f64) = (0.35, 1.5);
+/// Swing radii looked for on paper, points, whatever the scale says: a 1.5 m
+/// leaf at 1:20 is 213 pt, and beyond a plan's range there are only fillets,
+/// kerbs and site curves to find.
+const SWING_PT: (f64, f64) = (4.0, 300.0);
+
+/// A printed scale that a plan with door swings may be drawn at. A slope is
+/// written the same way ("1:12", "RAMP 1:20 MAX"), so a bare ratio steeper
+/// than 1:20 and one beside a slope word are not taken as scales.
+fn plan_scale_callout(text: &str) -> Option<f64> {
+	let k = parse_scale_callout(text)?;
+	let lower = text.to_lowercase();
+	let slope = lower.contains('%') || lower.split(|c: char| !c.is_alphanumeric()).any(|w| ["slope", "sloped", "ramp", "grade", "gradient", "pitch", "rise", "fall", "max", "min", "maximum", "minimum"].contains(&w));
+	let steepest = if text.contains('=') { 5.0 } else { 20.0 };
+	(!slope && (steepest..=1000.0).contains(&k)).then_some(k)
+}
+
+/// A length in metres, in words in `unit` ("0.35", "1150").
+fn length_in(metres: f64, unit: &str) -> String {
+	let v = metres * takeoff_core::units::length_factor("m", unit).unwrap_or(1.0);
+	if v >= 100.0 {
+		format!("{v:.0}")
+	} else {
+		format!("{v:.2}").trim_end_matches('0').trim_end_matches('.').to_string()
+	}
+}
+
+/// What the line work says about swing doors in a scope.
+struct DoorRead {
+	/// Boxes in page fractions.
+	doors: Vec<doors::Door>,
+	/// The leaf widths that were looked for, in words.
+	searched: String,
+}
+
+/// Door swings (arc + leaf) in the scope's own line work. Err says why the
+/// line work cannot answer here (the model sweeps instead).
+fn door_swings(ctx: &mut ToolCtx, page: u32, scope: FracRect, hidden_layers: Option<&[String]>) -> Result<DoorRead, String> {
+	// The line work comes with every layer on: swings on a hidden layer would be counted.
+	let hidden = match hidden_layers {
+		Some(h) => !h.is_empty(),
+		None => !ctx.doc.lock().data.hidden_layers.is_empty(),
+	};
+	if hidden || !ctx.drawing.default_off_layers().is_empty() {
+		return Err("a PDF layer is hidden, and the line work can only be read with every layer on".into());
+	}
+	let idx = ctx.snap_index(page).map_err(|e| format!("the page's line work could not be read ({e})"))?;
+	let (w, h) = ctx.doc.lock().page_size_pt(page);
+	let pt_per_m = |s: &PageScale| Some(1.0 / (scale_units_per_px(s, w, h)? * takeoff_core::units::length_factor(&s.unit, "m")?)).filter(|k: &f64| k.is_finite() && *k > 0.0);
+	// Swing radii of a door leaf at `k` points per metre.
+	let radii = |k: f64| ((LEAF_M.0 * k).max(SWING_PT.0), (LEAF_M.1 * k).min(SWING_PT.1));
+	let page_scale = ctx.doc.lock().data.scale_for(page).and_then(|s| Some((pt_per_m(s)?, s.unit.clone())));
+	// Details at their own scale (viewports) that the scope touches.
+	let details: Vec<(f64, String)> = ctx.doc.lock().data.viewports.iter().filter(|v| v.page == page && v.x < scope.x + scope.w && v.x + v.w > scope.x && v.y < scope.y + scope.h && v.y + v.h > scope.y).filter_map(|v| Some((pt_per_m(&v.scale)?, v.scale.unit.clone()))).collect();
+	// Where no scale is set: the scales printed on the sheet ("1 : 50",
+	// "1/4\" = 1'-0\""), else 1:200 to 1:20-ish.
+	let unscaled = page_scale.is_none().then(|| {
+		let printed: Vec<f64> = ctx.drawing.text_runs(page, None, 20_000).unwrap_or_default().iter().filter_map(|t| plan_scale_callout(&t.text)).collect();
+		if printed.is_empty() {
+			return ((8.0, 150.0), String::new());
+		}
+		let (lo, hi) = printed.iter().fold((f64::MAX, f64::MIN), |(a, b), k| (a.min(*k), b.max(*k)));
+		let r = ((LEAF_M.0 * PT_PER_M / hi).max(SWING_PT.0), (LEAF_M.1 * PT_PER_M / lo).min(SWING_PT.1));
+		let at = if lo == hi { format!("scale 1:{lo:.0}") } else { format!("scales 1:{lo:.0} to 1:{hi:.0}") };
+		(r, format!("; that is {}–{} m at the printed {at}", length_in(r.0 * hi / PT_PER_M, "m"), length_in(r.1 * lo / PT_PER_M, "m")))
+	});
+	// Everything a door can be anywhere in the scope; each swing is then held
+	// to the scale it is drawn at.
+	let ranges: Vec<(f64, f64)> = page_scale.iter().chain(&details).map(|s| radii(s.0)).chain(unscaled.iter().map(|u| u.0)).collect();
+	let r_range = ranges.iter().fold((f64::MAX, f64::MIN), |(a, b), r| (a.min(r.0), b.max(r.1)));
+	if r_range.0 > r_range.1 {
+		return Err(format!("at this scale a door swing is under {:.0} pt on paper, too small to read", SWING_PT.0));
+	}
+	let mut searched = Vec::new();
+	if page_scale.is_some() || !details.is_empty() {
+		// The widths looked for at every scale in the scope.
+		let (lo, hi) = page_scale.iter().chain(&details).map(|s| (radii(s.0).0 / s.0, radii(s.0).1 / s.0)).fold((0f64, f64::MAX), |(a, b), r| (a.max(r.0), b.min(r.1)));
+		let unit = page_scale.iter().chain(&details).map(|s| s.1.as_str()).next().unwrap_or("m");
+		searched.push(if lo <= hi { format!("door leaves {}–{} {unit} wide", length_in(lo, unit), length_in(hi, unit)) } else { format!("door leaves within {}–{} {unit} wide, as far as each detail's scale shows them", length_in(LEAF_M.0, unit), length_in(LEAF_M.1, unit)) });
+	}
+	if let Some((r, from)) = &unscaled {
+		searched.push(format!("door leaves drawn {:.0}–{:.0} pt wide on paper (no scale is set there{from})", r.0, r.1));
+	}
+	let searched = searched.join(", and ");
+	// Take line work a door's width around the scope so edge doors come whole.
+	let pad = r_range.1 * 1.2;
+	let (x0, y0, x1, y1) = (scope.x * w - pad, scope.y * h - pad, (scope.x + scope.w) * w + pad, (scope.y + scope.h) * h + pad);
+	let inside = |p: (f64, f64)| p.0 >= x0 && p.0 <= x1 && p.1 >= y0 && p.1 <= y1;
+	let segs: Vec<doors::Seg> = idx.segments.iter().map(|s| ((s.a.x * w, s.a.y * h), (s.b.x * w, s.b.y * h))).filter(|s| inside(s.0) || inside(s.1)).collect();
+	if segs.iter().filter(|s| (s.0 .0 - s.1 .0).hypot(s.0 .1 - s.1 .1) >= 2.0).count() < 50 {
+		return Err("there is too little line work here to read swings from (a scan?)".into());
+	}
+	let cancel = ctx.cancel.clone();
+	let (mut swings, whole) = doors::find_swings_until(&segs, r_range, &|| cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)));
+	if !whole {
+		return Err("the line work here is too dense to read swings from".into());
+	}
+	{
+		let doc = ctx.doc.lock();
+		swings.retain(|s| {
+			let (lo, hi) = doc.data.scale_at(page, Point { x: s.hinge.0 / w, y: s.hinge.1 / h }).and_then(&pt_per_m).map(&radii).or(unscaled.as_ref().map(|u| u.0)).unwrap_or(r_range);
+			s.radius >= lo && s.radius <= hi
+		});
+	}
+	let found: Vec<doors::Door> = doors::doors(&swings)
+		.into_iter()
+		.map(|mut d| {
+			d.bbox = (d.bbox.0 / w, d.bbox.1 / h, d.bbox.2 / w, d.bbox.3 / h);
+			d
+		})
+		.filter(|d| {
+			let (cx, cy) = ((d.bbox.0 + d.bbox.2) / 2.0, (d.bbox.1 + d.bbox.3) / 2.0);
+			cx >= scope.x && cx <= scope.x + scope.w && cy >= scope.y && cy <= scope.y + scope.h
+		})
+		.collect();
+	if found.is_empty() {
+		return Err(format!("no swing (quarter arc + leaf) was found in the line work for {searched}"));
+	}
+	Ok(DoorRead { doors: found, searched })
 }
 
 pub fn detect(ctx: &mut ToolCtx, a: DetectArgs) -> Result<ToolOutput, String> {
-	let p = ctx.vision()?;
 	let (page, scope) = scope_of(ctx, a.page, a.region.as_ref(), a.view.as_ref(), a.bbox.as_ref())?;
 	// Targets: one category with a hint/legend, or several described ones.
 	let mut targets: Vec<(String, String)> = Vec::new();
@@ -214,10 +398,9 @@ pub fn detect(ctx: &mut ToolCtx, a: DetectArgs) -> Result<ToolOutput, String> {
 	if targets.is_empty() {
 		return Err("give category (+ symbol_hint or legend) or targets".into());
 	}
-	let mut cat_ids = Vec::new();
-	for (name, hint) in &targets {
-		cat_ids.push(resolve_category(ctx, name, CategoryKind::Count, true, Some(hint.as_str()).filter(|h| !h.is_empty()))?);
-	}
+	// The items that exist already. New ones are made once the sweep can run,
+	// so a call that fails leaves no empty item behind.
+	let known: Vec<Option<String>> = targets.iter().map(|t| resolve_category(ctx, &t.0, CategoryKind::Count, false, None).ok()).collect();
 	// Legend crop: explicit box, else the category's stored legend region.
 	let legend_region = match (&a.legend_view, &a.legend_box) {
 		(Some(v), Some(b)) => {
@@ -225,7 +408,7 @@ pub fn detect(ctx: &mut ToolCtx, a: DetectArgs) -> Result<ToolOutput, String> {
 			let (x, y, w, h) = view_box_to_page(&view, b)?;
 			Some((view.page, FracRect { x, y, w, h }))
 		}
-		_ if targets.len() == 1 => ctx.doc.lock().data.category(&cat_ids[0]).and_then(|c| c.legend_region).map(|r| (r.page, FracRect { x: r.x, y: r.y, w: r.w, h: r.h })),
+		_ if targets.len() == 1 => known[0].as_ref().and_then(|id| ctx.doc.lock().data.category(id).and_then(|c| c.legend_region)).map(|r| (r.page, FracRect { x: r.x, y: r.y, w: r.w, h: r.h })),
 		_ => None,
 	};
 	if legend_region.is_none() && targets.iter().any(|t| t.1.trim().is_empty()) {
@@ -233,6 +416,81 @@ pub fn detect(ctx: &mut ToolCtx, a: DetectArgs) -> Result<ToolOutput, String> {
 	}
 	if legend_region.is_some() && targets.len() > 1 {
 		return Err("a legend sample works for one target; run multi-target sweeps with text hints".into());
+	}
+	// Which targets are swing doors, by the item's own name.
+	let kinds: Vec<Option<DoorKind>> = targets.iter().zip(&known).map(|(t, id)| swing_door(&id.as_ref().and_then(|id| ctx.doc.lock().data.category(id).map(|c| c.name.clone())).unwrap_or_else(|| t.0.clone()))).collect();
+	// Anything else needs the model whatever the line work says.
+	if kinds.iter().any(Option::is_none) {
+		ctx.vision()?;
+	}
+	ctx.emit(AgentEvent::Viewport { page, region: (scope.x, scope.y, scope.w, scope.h), label: format!("Sweeping for {}", targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>().join(", ")), drawing: None });
+	// Swing doors on a vector sheet: read the arcs and leaves from the line
+	// work. A vision model boxes wall corners, stair nosings, tags and light
+	// fixtures as swings, misses some and places boxes loosely; the geometry
+	// does none of that. Where the line work cannot answer (a scan, hidden
+	// layers, no swing found, door items it cannot tell apart) the doors
+	// still go to the model, and `doors_note` says why.
+	let mut geo: Vec<Option<Vec<doors::Door>>> = vec![None; targets.len()];
+	let (mut doors_note, mut searched) = (None, String::new());
+	// Swings found that no target asked for (one leaf, when only pairs are wanted).
+	let mut left_out = 0;
+	if kinds.iter().any(Option::is_some) {
+		let read = door_swings(ctx, page, scope, a.hidden_layers.as_deref());
+		if is_cancelled_now(ctx) {
+			return Err("cancelled".into());
+		}
+		match read.map(|r| (share_doors(&kinds, &r.doors), r)) {
+			Ok((Some(shares), r)) => {
+				left_out = r.doors.len() - shares.iter().flatten().map(Vec::len).sum::<usize>();
+				for (g, share) in geo.iter_mut().zip(shares) {
+					*g = share.map(|s| s.into_iter().map(|d| r.doors[d].clone()).collect());
+				}
+				searched = r.searched;
+			}
+			Ok((None, r)) => {
+				let names: Vec<String> = targets.iter().zip(&kinds).filter(|(_, k)| k.is_some()).map(|(t, _)| format!("\"{}\"", t.0)).collect();
+				doors_note = Some(format!("the line work shows {} swing door(s) but cannot tell {} apart", r.doors.len(), names.join(" from ")));
+			}
+			Err(why) => doors_note = Some(why),
+		}
+	}
+	// What the model still has to find (index into `targets`).
+	let by_model: Vec<usize> = (0..targets.len()).filter(|i| geo[*i].is_none()).collect();
+	let provider = match by_model.is_empty() {
+		true => None,
+		false => Some(ctx.vision().map_err(|e| match &doors_note {
+			Some(why) => format!("{e} (the doors could not be read from the line work: {why})"),
+			None => e,
+		})?),
+	};
+	let mut dets: Vec<Det> = Vec::new();
+	for (i, g) in geo.iter().enumerate() {
+		for d in g.iter().flatten() {
+			let note = (d.leaves == 2).then(|| "pair of doors (two leaves)".to_string());
+			dets.push(Det { target: i, b: (d.bbox.0, d.bbox.1, d.bbox.2 - d.bbox.0, d.bbox.3 - d.bbox.1), edge: false, note, exact: true });
+		}
+	}
+	let (mut raw, mut failed, mut n_tiles) = (0usize, 0usize, 0usize);
+	let mut first_error = None;
+	if let Some(p) = provider {
+		let model_targets: Vec<(String, String)> = by_model.iter().map(|&i| targets[i].clone()).collect();
+		let swept = sweep_tiles(ctx, &p, page, scope, &model_targets, legend_region, a.hidden_layers.as_deref())?;
+		n_tiles = swept.tiles;
+		raw = swept.raw;
+		failed = swept.failed;
+		first_error = swept.first_error;
+		dets.extend(swept.dets.into_iter().map(|mut d| {
+			d.target = by_model[d.target];
+			d
+		}));
+	}
+	if is_cancelled_now(ctx) {
+		return Err("cancelled".into());
+	}
+	// The sweep ran: now the items it fills are made.
+	let mut cat_ids = Vec::new();
+	for (name, hint) in &targets {
+		cat_ids.push(resolve_category(ctx, name, CategoryKind::Count, true, Some(hint.as_str()).filter(|h| !h.is_empty()))?);
 	}
 	if legend_region.is_some() {
 		let id = cat_ids[0].clone();
@@ -243,105 +501,16 @@ pub fn detect(ctx: &mut ToolCtx, a: DetectArgs) -> Result<ToolOutput, String> {
 			}
 		});
 	}
-	ctx.sync_layers(a.hidden_layers.as_deref())?;
-	let legend_png = match legend_region {
-		Some((lp, r)) => {
-			let pad_w = r.w * 0.15;
-			let pad_h = r.h * 0.15;
-			let rr = FracRect { x: r.x - pad_w, y: r.y - pad_h, w: r.w + 2.0 * pad_w, h: r.h + 2.0 * pad_h };
-			let img = ctx.drawing.render(lp, DETECT_DPI, rr, Some(600)).map_err(|e| e.to_string())?.image;
-			Some(png(&img))
-		}
-		None => None,
-	};
-	ctx.emit(AgentEvent::Viewport { page, region: (scope.x, scope.y, scope.w, scope.h), label: format!("Sweeping for {}", targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>().join(", ")), drawing: None });
-	let tiles = tiles(ctx, page, scope, DETECT_DPI, TILE_PX, TILE_STRIDE, MAX_TILES)?;
-	if a.hidden_layers.is_some() {
-		ctx.sync_layers(None)?;
-	}
-	let dialect = ctx.vision_dialect();
-	let multi = targets.len() > 1;
-	let prompt_for = |seen: (u32, u32)| -> String {
-		let spec = format!(
-			"Respond with ONLY a JSON array where each entry is a location plus a \"label\": \"<short note>\". {}",
-			dialect.box_request(seen.0, seen.1)
-		);
-		if legend_png.is_some() {
-			let hint = if targets[0].1.is_empty() { String::new() } else { format!(" ({})", targets[0].1) };
-			format!("Image 1 shows a construction drawing symbol{hint}. Image 2 is a section of a construction drawing. Find EVERY instance of the image-1 symbol in image 2. {spec} Only report clear matches of this exact symbol. {EMPTY_RULE}")
-		} else if multi {
-			let list: Vec<String> = targets.iter().enumerate().map(|(i, t)| format!("{}. \"{}\": {}", i + 1, t.0, t.1)).collect();
-			format!(
-				"The image is a section of a construction drawing. Find EVERY instance of ANY of these items:\n{}\n{spec} Each entry's \"label\" MUST begin with the exact key of the item it is (e.g. \"{}\"), optionally followed by a short note. Only report clear matches. {EMPTY_RULE}",
-				list.join("\n"),
-				targets[0].0
-			)
-		} else {
-			format!("The image is a section of a construction drawing. Find EVERY instance of this symbol/item: {}. {spec} Only report clear matches of the described symbol. {EMPTY_RULE}", targets[0].1)
-		}
-	};
-	let cancel = ctx.cancel.clone();
-	let is_cancelled = move || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
-	let replies = parallel(&tiles, concurrency(&p), &is_cancelled, |t| {
-		let prompt = prompt_for(t.seen);
-		let mut imgs: Vec<&[u8]> = Vec::new();
-		if let Some(l) = &legend_png {
-			imgs.push(l);
-		}
-		imgs.push(&t.png);
-		ask(&p, &prompt, &imgs)
-	});
-	let mut dets: Vec<Det> = Vec::new();
-	let (mut raw, mut failed) = (0usize, 0usize);
-	let mut first_error = None;
-	for (t, r) in tiles.iter().zip(replies) {
-		let text = match r {
-			Some(Ok(t)) => t,
-			Some(Err(e)) => {
-				failed += 1;
-				first_error.get_or_insert(e);
-				continue;
-			}
-			None => continue,
-		};
-		for bx in dialect.parse_boxes(&text) {
-			if !dialect.box_in_bounds(bx.clone(), t.seen.0 as f64, t.seen.1 as f64) {
-				continue;
-			}
-			raw += 1;
-			let f = dialect.box_to_fractions(bx.clone(), t.seen.0 as f64, t.seen.1 as f64);
-			if f.2 <= 0.0 || f.3 <= 0.0 || f.2 * f.3 > 0.35 {
-				continue; // a "symbol" spanning most of the tile is a hallucination
-			}
-			let target = if multi {
-				let l = bx.label.clone().unwrap_or_default().to_lowercase();
-				match targets.iter().position(|tg| l.starts_with(&tg.0.to_lowercase())).or_else(|| targets.iter().position(|tg| l.contains(&tg.0.to_lowercase()))) {
-					Some(i) => i,
-					None => continue,
-				}
-			} else {
-				0
-			};
-			let m = 0.004;
-			let edge = f.0 <= m || f.1 <= m || f.0 + f.2 >= 1.0 - m || f.1 + f.3 >= 1.0 - m;
-			let b = takeoff_core::coords::region_to_page((t.region.x, t.region.y, t.region.w, t.region.h), f);
-			let note = bx.label.filter(|l| {
-				let l = l.to_lowercase();
-				["?", "maybe", "possibl", "unclear", "partial", "uncertain"].iter().any(|k| l.contains(k))
-			});
-			dets.push(Det { target, b, edge, note });
-		}
-	}
-	if is_cancelled_now(ctx) {
-		return Err("cancelled".into());
-	}
 	// Cross-tile dedup: tiles overlap by 200 px; keep interior boxes over edge-cut ones.
+	// Swings read from the line work are one per door already, and two doors
+	// whose swings overlap are still two doors.
 	dets.sort_by_key(|d| d.edge);
 	let mut kept: Vec<Det> = Vec::new();
 	for d in dets {
-		let dup = kept.iter().any(|k| {
-			k.target == d.target && (iou(k.b, d.b) > 0.3 || ((k.b.0 + k.b.2 / 2.0) - (d.b.0 + d.b.2 / 2.0)).hypot((k.b.1 + k.b.3 / 2.0) - (d.b.1 + d.b.3 / 2.0)) < 0.004)
-		});
+		let dup = !d.exact
+			&& kept.iter().any(|k| {
+				k.target == d.target && (iou(k.b, d.b) > 0.3 || ((k.b.0 + k.b.2 / 2.0) - (d.b.0 + d.b.2 / 2.0)).hypot((k.b.1 + k.b.3 / 2.0) - (d.b.1 + d.b.3 / 2.0)) < 0.004)
+			});
 		if !dup {
 			kept.push(d);
 		}
@@ -381,17 +550,35 @@ pub fn detect(ctx: &mut ToolCtx, a: DetectArgs) -> Result<ToolOutput, String> {
 		}
 	}
 	ctx.emit(AgentEvent::DocChanged);
-	let mut text = format!("Swept {} tile(s) on page {page}", tiles.len());
+	let mut text = if n_tiles > 0 { format!("Swept {n_tiles} tile(s) on page {page}") } else { format!("Read the line work on page {page}") };
 	if failed > 0 {
 		text.push_str(&format!(" ({failed} failed: {})", first_error.unwrap_or_default()));
 	}
-	text.push_str(&format!(". {raw} raw find(s) → {} after dedup", kept.len()));
+	if n_tiles > 0 {
+		text.push_str(&format!(". {raw} raw find(s)"));
+	}
+	text.push_str(&format!(" → {} after dedup", kept.len()));
 	if skipped > 0 {
 		text.push_str(&format!(", {skipped} already marked"));
 	}
 	text.push_str(".\n");
 	for (i, (name, _)) in targets.iter().enumerate() {
-		text.push_str(&format!("  {name}: +{} pending mark(s)\n", added[i].len()));
+		let how = match (&geo[i], kinds[i]) {
+			(Some(g), Some(DoorKind::Single)) => format!(" — {} one-leaf swing door(s) read from the drawing's own arcs + leaves", g.len()),
+			(Some(g), Some(DoorKind::Double)) => format!(" — {} pair(s) of swing doors read from the drawing's own arcs + leaves", g.len()),
+			(Some(g), _) => format!(" — {} swing door(s) read from the drawing's own arcs + leaves", g.len()),
+			(None, _) => String::new(),
+		};
+		text.push_str(&format!("  {name}: +{} pending mark(s){how}\n", added[i].len()));
+	}
+	if geo.iter().any(Option::is_some) {
+		text.push_str(&format!("Doors: the line work was searched for swings (quarter arc + leaf) of {searched}. NOT looked for: swings outside that range (a detail at another scale), sliding, pocket and overhead doors, cased openings and any door drawn without a swing — check for those yourself. Wall corners, stairs, tags and fixtures are not counted.\n"));
+		if left_out > 0 {
+			text.push_str(&format!("{left_out} more swing door(s) in the line work have a different number of leaves than was asked for and were not marked.\n"));
+		}
+	}
+	if let Some(why) = &doors_note {
+		text.push_str(&format!("The doors were left to the model's sweep, not read from the line work: {why}.\n"));
 	}
 	text.push_str("A count you have not looked at is not a count: check the render below, zoom into dense areas, add what was missed and delete false finds (by location).");
 	let mut out = ToolOutput::text(text);
@@ -401,6 +588,108 @@ pub fn detect(ctx: &mut ToolCtx, a: DetectArgs) -> Result<ToolOutput, String> {
 		out.images.push(img);
 	}
 	Ok(out)
+}
+
+struct Swept {
+	dets: Vec<Det>,
+	tiles: usize,
+	raw: usize,
+	failed: usize,
+	first_error: Option<String>,
+}
+
+/// The vision sweep: tiles of the scope to the model, boxes back (targets
+/// indexed into `targets`).
+fn sweep_tiles(ctx: &mut ToolCtx, p: &ProviderConfig, page: u32, scope: FracRect, targets: &[(String, String)], legend_region: Option<(u32, FracRect)>, hidden_layers: Option<&[String]>) -> Result<Swept, String> {
+	ctx.sync_layers(hidden_layers)?;
+	let legend_png = match legend_region {
+		Some((lp, r)) => {
+			let pad_w = r.w * 0.15;
+			let pad_h = r.h * 0.15;
+			let rr = FracRect { x: r.x - pad_w, y: r.y - pad_h, w: r.w + 2.0 * pad_w, h: r.h + 2.0 * pad_h };
+			let img = ctx.drawing.render(lp, DETECT_DPI, rr, Some(600)).map_err(|e| e.to_string())?.image;
+			Some(png(&img))
+		}
+		None => None,
+	};
+	let tiles = tiles(ctx, page, scope, DETECT_DPI, TILE_PX, TILE_STRIDE, MAX_TILES)?;
+	if hidden_layers.is_some() {
+		ctx.sync_layers(None)?;
+	}
+	let dialect = ctx.vision_dialect();
+	let multi = targets.len() > 1;
+	let prompt_for = |seen: (u32, u32)| -> String {
+		let spec = format!(
+			"Respond with ONLY a JSON array where each entry is a location plus a \"label\": \"<short note>\". {}",
+			dialect.box_request(seen.0, seen.1)
+		);
+		if legend_png.is_some() {
+			let hint = if targets[0].1.is_empty() { String::new() } else { format!(" ({})", targets[0].1) };
+			format!("Image 1 shows a construction drawing symbol{hint}. Image 2 is a section of a construction drawing. Find EVERY instance of the image-1 symbol in image 2. {spec} Only report clear matches of this exact symbol. {EMPTY_RULE}")
+		} else if multi {
+			let list: Vec<String> = targets.iter().enumerate().map(|(i, t)| format!("{}. \"{}\": {}", i + 1, t.0, t.1)).collect();
+			format!(
+				"The image is a section of a construction drawing. Find EVERY instance of ANY of these items:\n{}\n{spec} Each entry's \"label\" MUST begin with the exact key of the item it is (e.g. \"{}\"), optionally followed by a short note. Only report clear matches. {EMPTY_RULE}",
+				list.join("\n"),
+				targets[0].0
+			)
+		} else {
+			format!("The image is a section of a construction drawing. Find EVERY instance of this symbol/item: {}. {spec} Only report clear matches of the described symbol. {EMPTY_RULE}", targets[0].1)
+		}
+	};
+	let cancel = ctx.cancel.clone();
+	let is_cancelled = move || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+	let replies = parallel(&tiles, concurrency(p), &is_cancelled, |t| {
+		let prompt = prompt_for(t.seen);
+		let mut imgs: Vec<&[u8]> = Vec::new();
+		if let Some(l) = &legend_png {
+			imgs.push(l);
+		}
+		imgs.push(&t.png);
+		ask(p, &prompt, &imgs)
+	});
+	let mut dets: Vec<Det> = Vec::new();
+	let (mut raw, mut failed) = (0usize, 0usize);
+	let mut first_error = None;
+	for (t, r) in tiles.iter().zip(replies) {
+		let text = match r {
+			Some(Ok(t)) => t,
+			Some(Err(e)) => {
+				failed += 1;
+				first_error.get_or_insert(e);
+				continue;
+			}
+			None => continue,
+		};
+		for bx in dialect.parse_boxes(&text) {
+			if !dialect.box_in_bounds(bx.clone(), t.seen.0 as f64, t.seen.1 as f64) {
+				continue;
+			}
+			raw += 1;
+			let f = dialect.box_to_fractions(bx.clone(), t.seen.0 as f64, t.seen.1 as f64);
+			if f.2 <= 0.0 || f.3 <= 0.0 || f.2 * f.3 > 0.35 {
+				continue; // a "symbol" spanning most of the tile is a hallucination
+			}
+			let target = if multi {
+				let l = bx.label.clone().unwrap_or_default().to_lowercase();
+				match targets.iter().position(|tg| l.starts_with(&tg.0.to_lowercase())).or_else(|| targets.iter().position(|tg| l.contains(&tg.0.to_lowercase()))) {
+					Some(i) => i,
+					None => continue,
+				}
+			} else {
+				0
+			};
+			let m = 0.004;
+			let edge = f.0 <= m || f.1 <= m || f.0 + f.2 >= 1.0 - m || f.1 + f.3 >= 1.0 - m;
+			let b = takeoff_core::coords::region_to_page((t.region.x, t.region.y, t.region.w, t.region.h), f);
+			let note = bx.label.filter(|l| {
+				let l = l.to_lowercase();
+				["?", "maybe", "possibl", "unclear", "partial", "uncertain"].iter().any(|k| l.contains(k))
+			});
+			dets.push(Det { target, b, edge, note, exact: false });
+		}
+	}
+	Ok(Swept { dets, tiles: tiles.len(), raw, failed, first_error })
 }
 
 fn is_cancelled_now(ctx: &ToolCtx) -> bool {
@@ -1267,6 +1556,58 @@ pub fn trace(ctx: &mut ToolCtx, a: TraceArgs) -> Result<ToolOutput, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn swing_doors_go_by_the_items_name() {
+		for name in ["Door", "Doors", "DOORS", "Single door", "Double door", "Interior door", "Swing door", "Hinged doors", "Pair of doors", "Door - 900 wide"] {
+			assert!(is_swing_door(name), "{name}");
+		}
+		// Not doors, parts and devices on doors, doors drawn without a swing.
+		for name in [
+			"Outdoor unit", "Indoor unit", "Door bell", "Doorbell", "Magnetic door holder", "Door contact", "Swing check valve", "Exit sign above doors", "Door closers", "Door hardware", "Door frame", "Door tags", "Door number",
+			"Card reader at door", "Door lock", "Door stops", "Door switch", "Unit doors", "Overhead door", "Sliding doors", "Roll-up door", "Bi-fold door", "Pocket door", "Revolving door", "Garage door", "Double acting door", "Swing", "Window",
+		] {
+			assert!(!is_swing_door(name), "{name}");
+		}
+		assert_eq!(swing_door("Door"), Some(DoorKind::Any));
+		assert_eq!(swing_door("Single door"), Some(DoorKind::Single));
+		assert_eq!(swing_door("Doors (single)"), Some(DoorKind::Single));
+		assert_eq!(swing_door("Double doors"), Some(DoorKind::Double));
+		assert_eq!(swing_door("Pair of doors"), Some(DoorKind::Double));
+		assert_eq!(swing_door("Single and double doors"), Some(DoorKind::Any));
+	}
+
+	#[test]
+	fn each_door_goes_to_one_target() {
+		let door = |leaves| doors::Door { bbox: (0.0, 0.0, 1.0, 1.0), leaves, radius: 1.0 };
+		let found = [door(1), door(2), door(1)];
+		let (any, single, double) = (Some(DoorKind::Any), Some(DoorKind::Single), Some(DoorKind::Double));
+		// One door item (beside one that is not a door) takes them all.
+		assert_eq!(share_doors(&[None, any], &found), Some(vec![None, Some(vec![0, 1, 2])]));
+		// Single and double: split by leaves, alone or together.
+		assert_eq!(share_doors(&[single], &found), Some(vec![Some(vec![0, 2])]));
+		assert_eq!(share_doors(&[double], &found), Some(vec![Some(vec![1])]));
+		assert_eq!(share_doors(&[double, single], &found), Some(vec![Some(vec![1]), Some(vec![0, 2])]));
+		// Two items that would both get a door: the line work cannot say.
+		assert_eq!(share_doors(&[any, any], &found), None);
+		assert_eq!(share_doors(&[any, single], &found), None);
+		assert_eq!(share_doors(&[single, single, double], &found), None);
+		// No pair on the sheet: "Door" and "Double door" do not collide.
+		assert_eq!(share_doors(&[any, double], &[door(1)]), Some(vec![Some(vec![0]), Some(vec![])]));
+	}
+
+	#[test]
+	fn slopes_are_not_plan_scales() {
+		assert_eq!(plan_scale_callout("1 : 50"), Some(50.0));
+		assert_eq!(plan_scale_callout("SCALE 1:100"), Some(100.0));
+		assert_eq!(plan_scale_callout("1:20"), Some(20.0));
+		assert_eq!(plan_scale_callout("SCALE: 1/4\" = 1'-0\""), Some(48.0));
+		assert_eq!(plan_scale_callout("1\" = 1'-0\""), Some(12.0));
+		// Ramp and grading slopes, and details far too large for a plan.
+		for slope in ["1:5", "1:10", "1:12", "1 : 12", "RAMP 1:20 MAX", "SLOPE 1:50", "1:20 (5%)", "1:2", "1:5000"] {
+			assert_eq!(plan_scale_callout(slope), None, "{slope}");
+		}
+	}
 
 	#[test]
 	fn scale_callouts() {
